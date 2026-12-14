@@ -23,15 +23,66 @@ export function cspFor(p: PreviewPolicy): string {
   return `default-src 'none'; img-src data: blob:; media-src data: blob:; font-src data:; style-src 'unsafe-inline' data:; script-src ${script}; form-action 'none'`;
 }
 
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+function isSameDocumentHash(raw: string): boolean {
+  const clean = raw.replace(/[\t\n\r]/g, "").trim();
+  return clean.startsWith("#") || /^about:srcdoc#/i.test(clean);
+}
+
+/** Keeps static same-document `#` links inside the srcdoc frame when `<base target="_blank">` is injected. */
+function rewriteStaticHashLinks(html: string): string {
+  if (typeof DOMParser === "undefined" || !html.includes("#") || !/href\s*=/i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  let changed = false;
+  for (const link of doc.querySelectorAll("a, area")) {
+    if ((link.getAttribute("target") ?? "").trim()) continue;
+    const rawHref =
+      link.getAttribute("href") ??
+      link.getAttributeNS(XLINK_NS, "href") ??
+      link.getAttribute("xlink:href");
+    if (!rawHref || !isSameDocumentHash(rawHref)) continue;
+    link.setAttribute("target", "_self");
+    changed = true;
+  }
+  if (!changed) return html;
+  const doctype = /^\s*(?:<\?xml[^>]*>\s*)?(<!doctype[^>]*>)?/i.exec(html)?.[0] ?? "";
+  return doctype + doc.documentElement.outerHTML;
+}
+
+/**
+ * Capture-phase click shim injected ahead of page `<head>` only when scripts are enabled: keeps dynamically inserted
+ * same-document `#` / `about:srcdoc#` links navigating inside the `srcdoc` frame instead of inheriting
+ * `<base target="_blank">` and opening a blank `about:srcdoc#...` tab, while leaving external links on `_blank`.
+ */
+const HASH_LINK_SCRIPT =
+  `<script>(function(){` +
+  `var s=new WeakSet(),X="${XLINK_NS}";` +
+  `function h(a){return(a.getAttribute("href")||a.getAttributeNS(X,"href")||a.getAttribute("xlink:href")||"").replace(/[\\t\\n\\r]/g,"").trim()}` +
+  `function isHash(u){return u.charAt(0)==="#"||/^about:srcdoc#/i.test(u)}` +
+  `document.addEventListener("click",function(e){` +
+  `if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;` +
+  `var n=(e.composedPath&&e.composedPath()[0])||e.target;` +
+  `if(n&&n.nodeType===3)n=n.parentElement;` +
+  `var a=n&&n.closest?n.closest("a,area"):null;` +
+  `if(!a)return;` +
+  `var u=h(a);` +
+  `if(isHash(u)){if(!(a.getAttribute("target")||"").trim()){s.add(a);a.setAttribute("target","_self")}}` +
+  `else if(s.has(a)){s.delete(a);if(a.getAttribute("target")==="_self")a.removeAttribute("target")}` +
+  `},true);` +
+  `if(document.currentScript)document.currentScript.remove();` +
+  `})()</script>`;
+
 /**
  * The page with the policy and `<base target="_blank">` put first, after the doctype (before it would put the page in
  * quirks mode; the parser moves a leading <meta> into <head> anyway, ahead of anything the page loads).
  */
 export function previewDocument(html: string, p: PreviewPolicy): string {
+  const prepared = rewriteStaticHashLinks(html);
   const csp = cspFor(p);
-  const inject = `${csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}">` : ""}<base target="_blank">`;
-  const m = /^\s*(?:<\?xml[^>]*>\s*)?(<!doctype[^>]*>)?/i.exec(html)!;
-  return html.slice(0, m[0].length) + inject + html.slice(m[0].length);
+  const inject = `${csp ? `<meta http-equiv="Content-Security-Policy" content="${csp}">` : ""}<base target="_blank">${p.scripts ? HASH_LINK_SCRIPT : ""}`;
+  const m = /^\s*(?:<\?xml[^>]*>\s*)?(<!doctype[^>]*>)?/i.exec(prepared)!;
+  return prepared.slice(0, m[0].length) + inject + prepared.slice(m[0].length);
 }
 
 const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/gi;

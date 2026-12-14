@@ -9,6 +9,7 @@ import { t } from "../../../i18n";
 import { READ_TIMEOUT_MS } from "../../../lib/api";
 import { HtmlPreview } from "./HtmlPreview";
 import { INLINE_LIMITS } from "../../../lib/html-inline";
+import { previewDocument } from "../../../lib/html-preview";
 
 // The Publish button's availability probe (GET /artifacts/config) goes through the same global fetch these tests stub,
 // so it would take the single Response a test hands out before the sibling read does. Publishing is off here.
@@ -227,5 +228,92 @@ describe("HtmlPreview script notice and custom sandbox", () => {
     const reload = host.querySelector(`button[aria-label="${t("session-files-htmlpreview.reload")}"]`) as HTMLButtonElement;
     await act(async () => reload.click());
     expect(onReload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("HtmlPreview same-document #hash links", () => {
+  it("keeps static #hash links in-frame with scripts off while leaving external and explicit-target links alone", () => {
+    const raw = `<!doctype html><html><body>
+      <a id="hash" href="#sec-2">Jump</a>
+      <a id="srcdoc-hash" href="about:srcdoc#sec-3">Srcdoc jump</a>
+      <a id="explicit" href="#sec-2" target="_blank">Explicit blank</a>
+      <a id="ext" href="https://example.com#sec-2">External</a>
+      <map name="m"><area id="area-hash" href="#sec-2"></map>
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <a id="svg-hash" xlink:href="#sec-2"><rect width="10" height="10"/></a>
+      </svg>
+    </body></html>`;
+    const out = previewDocument(raw, { scripts: false, network: false });
+    const doc = new DOMParser().parseFromString(out, "text/html");
+
+    expect(doc.getElementById("hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("srcdoc-hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("area-hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("svg-hash")?.getAttribute("target")).toBe("_self");
+    expect(doc.getElementById("explicit")?.getAttribute("target")).toBe("_blank");
+    expect(doc.getElementById("ext")?.hasAttribute("target")).toBe(false);
+  });
+
+  it("sets target=_self on dynamically inserted #hash links when scripts are enabled and restores _blank if href becomes external", () => {
+    const out = previewDocument("<!doctype html><html><body></body></html>", { scripts: true, network: false });
+    const match = /<script>([\s\S]*?)<\/script>/.exec(out);
+    expect(match).not.toBeNull();
+
+    const sandboxDoc = document.implementation.createHTMLDocument("preview");
+    const runShim = new Function("document", match![1]) as (doc: Document) => void;
+    runShim(sandboxDoc);
+
+    sandboxDoc.body.innerHTML = `
+      <a id="dyn-hash" href="#graph"><span id="dyn-label">Graph</span></a>
+      <a id="dyn-srcdoc" href="about:srcdoc#proof">Proof</a>
+      <a id="dyn-explicit" href="#keep-blank" target="_blank">Blank</a>
+      <a id="dyn-ext" href="https://example.com">External</a>
+      <map name="m"><area id="dyn-area" href="#region"></map>
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <a id="dyn-svg" xlink:href="#node"><rect id="dyn-rect" width="10" height="10"/></a>
+      </svg>
+    `;
+
+    const click = (el: Element, init: MouseEventInit = {}) => {
+      const ev = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...init });
+      el.dispatchEvent(ev);
+    };
+
+    // Modifier clicks leave target untouched.
+    const dynHash = sandboxDoc.getElementById("dyn-hash")!;
+    click(sandboxDoc.getElementById("dyn-label")!, { ctrlKey: true });
+    expect(dynHash.hasAttribute("target")).toBe(false);
+
+    // Plain left-click sets target="_self" while keeping the raw "#graph" href attribute intact.
+    click(sandboxDoc.getElementById("dyn-label")!);
+    expect(dynHash.getAttribute("target")).toBe("_self");
+    expect(dynHash.getAttribute("href")).toBe("#graph");
+
+    // Reusing the same element for an external URL clears our injected target="_self".
+    dynHash.setAttribute("href", "https://example.com/out");
+    click(dynHash);
+    expect(dynHash.hasAttribute("target")).toBe(false);
+
+    // about:srcdoc#..., <area>, and SVG <a xlink:href="#..."> all navigate in-frame.
+    const dynSrcdoc = sandboxDoc.getElementById("dyn-srcdoc")!;
+    click(dynSrcdoc);
+    expect(dynSrcdoc.getAttribute("target")).toBe("_self");
+
+    const dynArea = sandboxDoc.getElementById("dyn-area")!;
+    click(dynArea);
+    expect(dynArea.getAttribute("target")).toBe("_self");
+
+    const dynSvg = sandboxDoc.getElementById("dyn-svg")!;
+    click(sandboxDoc.getElementById("dyn-rect")!);
+    expect(dynSvg.getAttribute("target")).toBe("_self");
+
+    // Explicit target="_blank" and external links are not rewritten to _self.
+    const dynExplicit = sandboxDoc.getElementById("dyn-explicit")!;
+    click(dynExplicit);
+    expect(dynExplicit.getAttribute("target")).toBe("_blank");
+
+    const dynExt = sandboxDoc.getElementById("dyn-ext")!;
+    click(dynExt);
+    expect(dynExt.hasAttribute("target")).toBe(false);
   });
 });
