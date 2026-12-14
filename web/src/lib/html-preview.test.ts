@@ -33,7 +33,7 @@ describe("HTML preview policy", () => {
     const page = '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'sha256-abc\'"></head><body></body></html>';
     const off = previewDocument(page, { scripts: false, network: false });
     expect(off).toContain('<base target="_blank"><html>');
-    expect(off).not.toContain("document.addEventListener");
+    expect(off).not.toContain("window.addEventListener");
 
     const on = previewDocument(page, { scripts: true, network: false });
     const baseIdx = on.indexOf('<base target="_blank">');
