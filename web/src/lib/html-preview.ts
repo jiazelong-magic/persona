@@ -25,9 +25,9 @@ export function cspFor(p: PreviewPolicy): string {
 
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 
-function extractHashFragment(raw: string): string | null {
+function extractHashFragment(raw: string, localBase: boolean): string | null {
   const clean = raw.replace(/[\t\n\r]/g, "").trim();
-  if (clean.startsWith("#")) return clean;
+  if (clean.startsWith("#")) return localBase ? clean : null;
   if (/^about:srcdoc#/i.test(clean)) return clean.slice(clean.indexOf("#"));
   return null;
 }
@@ -40,6 +40,8 @@ function extractHashFragment(raw: string): string | null {
 function rewriteStaticHashLinks(html: string): string {
   if (typeof DOMParser === "undefined" || !html.includes("#") || !/href\s*=/i.test(html)) return html;
   const doc = new DOMParser().parseFromString(html, "text/html");
+  // Only the inherited fallback base needs correcting. An explicit base can point to another document.
+  const localBase = !doc.querySelector("base[href]") || doc.baseURI.split("#")[0] === "about:srcdoc";
   let changed = false;
   for (const link of doc.querySelectorAll("a, area")) {
     const target = (link.getAttribute("target") ?? "").trim().toLowerCase();
@@ -54,7 +56,7 @@ function rewriteStaticHashLinks(html: string): string {
         : hasXlinkAttr
           ? (link.getAttribute("xlink:href") ?? "")
           : "";
-    const fragment = rawHref ? extractHashFragment(rawHref) : null;
+    const fragment = rawHref ? extractHashFragment(rawHref, localBase) : null;
     if (!fragment) continue;
     const nextHref = `about:srcdoc${fragment}`;
     if (hasHref && !hasXlinkNs && !hasXlinkAttr && link.getAttribute("href") === nextHref && target === "_self") continue;
@@ -71,7 +73,7 @@ function rewriteStaticHashLinks(html: string): string {
 
 /**
  * Bubble-phase click shim injected ahead of page `<head>` only when scripts are enabled: intercepts unhandled
- * same-document `#` / `about:srcdoc#` link clicks and updates `location.hash` directly so the `about:srcdoc` frame
+ * same-document `#` / `about:srcdoc#` link clicks and uses native fragment navigation so the `about:srcdoc` frame
  * neither opens a new tab (via `<base target="_blank">`) nor navigates to the parent page URL (via `about:srcdoc`'s
  * inherited fallback base URL), while leaving external links on `_blank` and never mutating link attributes.
  */
@@ -79,7 +81,7 @@ const HASH_LINK_SCRIPT =
   `<script>(function(){` +
   `var X="${XLINK_NS}";` +
   `function h(a){return(a.getAttribute("href")||a.getAttributeNS(X,"href")||a.getAttribute("xlink:href")||"").replace(/[\\t\\n\\r]/g,"").trim()}` +
-  `function frag(u){return u.charAt(0)==="#"?u:/^about:srcdoc#/i.test(u)?u.slice(u.indexOf("#")):""}` +
+  `function frag(u){if(u.charAt(0)==="#")return !document.querySelector("base[href]")||document.baseURI.split("#")[0]==="about:srcdoc"?u:"";return /^about:srcdoc#/i.test(u)?u.slice(u.indexOf("#")):""}` +
   `window.addEventListener("click",function(e){` +
   `if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;` +
   `var n=(e.composedPath&&e.composedPath()[0])||e.target;` +
@@ -91,10 +93,8 @@ const HASH_LINK_SCRIPT =
   `var f=frag(h(a));` +
   `if(!f)return;` +
   `e.preventDefault();` +
-  `if(location.hash===f){` +
-  `var id=f.slice(1);try{id=decodeURIComponent(id)}catch(_){}` +
-  `if(!id){scrollTo(0,0)}else{var el=document.getElementById(id)||document.getElementsByName(id)[0];if(el&&el.scrollIntoView)el.scrollIntoView()}` +
-  `}else{location.hash=f}` +
+  // Assign the full URL even for a repeated fragment so the browser scrolls to the indicated part again.
+  `location.assign("about:srcdoc"+f);` +
   `},false);` +
   `if(document.currentScript)document.currentScript.remove();` +
   `})()</script>`;

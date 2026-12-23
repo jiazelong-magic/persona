@@ -264,27 +264,33 @@ describe("HtmlPreview same-document #hash links", () => {
     expect(doc.getElementById("ext")?.hasAttribute("target")).toBe(false);
   });
 
-  it("navigates dynamically inserted #hash links via location.hash when scripts are enabled without mutating link attributes", () => {
+  it("keeps fragments relative to an explicit external base with scripts off", () => {
+    const out = previewDocument('<base href="https://example.com/docs/"><a href="#section">Docs</a><a href="about:srcdoc#here">Here</a>', { scripts: false, network: false });
+    const [docs, here] = new DOMParser().parseFromString(out, "text/html").links;
+    expect(docs.href).toBe("https://example.com/docs/#section");
+    expect(docs.hasAttribute("target")).toBe(false);
+    expect(here.target).toBe("_self");
+  });
+
+  it("navigates dynamically inserted #hash links when scripts are enabled without mutating link attributes", () => {
     const out = previewDocument("<!doctype html><html><body></body></html>", { scripts: true, network: false });
     const match = /<script>([\s\S]*?)<\/script>/.exec(out);
     expect(match).not.toBeNull();
 
     const listeners = new Map<string, EventListener[]>();
-    const fakeLocation = { hash: "" };
-    const fakeScrollTo = vi.fn();
+    const fakeLocation = { assign: vi.fn() };
     const fakeWin = {
       addEventListener(type: string, fn: EventListener) {
         listeners.set(type, [...(listeners.get(type) ?? []), fn]);
       },
     };
     const sandboxDoc = document.implementation.createHTMLDocument("preview");
-    const runShim = new Function("window", "document", "location", "scrollTo", match![1]) as (
+    const runShim = new Function("window", "document", "location", match![1]) as (
       win: typeof fakeWin,
       doc: Document,
       loc: typeof fakeLocation,
-      scrollTo: typeof fakeScrollTo,
     ) => void;
-    runShim(fakeWin, sandboxDoc, fakeLocation, fakeScrollTo);
+    runShim(fakeWin, sandboxDoc, fakeLocation);
 
     sandboxDoc.body.innerHTML = `
       <a id="dyn-hash" href="#graph"><span id="dyn-label">Graph</span></a>
@@ -307,11 +313,11 @@ describe("HtmlPreview same-document #hash links", () => {
     // Modifier clicks are not intercepted.
     const dynHash = sandboxDoc.getElementById("dyn-hash")!;
     expect(click(sandboxDoc.getElementById("dyn-label")!, { ctrlKey: true }).defaultPrevented).toBe(false);
-    expect(fakeLocation.hash).toBe("");
+    expect(fakeLocation.assign).not.toHaveBeenCalled();
 
-    // Plain left-click intercepts navigation and updates location.hash without mutating href or target.
+    // Plain left-click intercepts navigation and navigates without mutating href or target.
     expect(click(sandboxDoc.getElementById("dyn-label")!).defaultPrevented).toBe(true);
-    expect(fakeLocation.hash).toBe("#graph");
+    expect(fakeLocation.assign).toHaveBeenLastCalledWith("about:srcdoc#graph");
     expect(dynHash.getAttribute("href")).toBe("#graph");
     expect(dynHash.hasAttribute("target")).toBe(false);
 
@@ -320,15 +326,30 @@ describe("HtmlPreview same-document #hash links", () => {
     expect(click(dynHash).defaultPrevented).toBe(false);
     expect(dynHash.hasAttribute("target")).toBe(false);
 
-    // about:srcdoc#..., <area>, and SVG <a xlink:href="#..."> all update location.hash in-frame.
+    // about:srcdoc#..., <area>, and SVG <a xlink:href="#..."> all navigate in-frame.
     expect(click(sandboxDoc.getElementById("dyn-srcdoc")!).defaultPrevented).toBe(true);
-    expect(fakeLocation.hash).toBe("#proof");
+    expect(fakeLocation.assign).toHaveBeenLastCalledWith("about:srcdoc#proof");
 
     expect(click(sandboxDoc.getElementById("dyn-area")!).defaultPrevented).toBe(true);
-    expect(fakeLocation.hash).toBe("#region");
+    expect(fakeLocation.assign).toHaveBeenLastCalledWith("about:srcdoc#region");
 
     expect(click(sandboxDoc.getElementById("dyn-rect")!).defaultPrevented).toBe(true);
-    expect(fakeLocation.hash).toBe("#node");
+    expect(fakeLocation.assign).toHaveBeenLastCalledWith("about:srcdoc#node");
+
+    // A base added after the shim runs changes bare fragments, but not absolute srcdoc links.
+    sandboxDoc.head.innerHTML = '<base href="https://example.com/docs/">';
+    dynHash.setAttribute("href", "#section");
+    expect(click(dynHash).defaultPrevented).toBe(false);
+    expect(click(sandboxDoc.getElementById("dyn-srcdoc")!).defaultPrevented).toBe(true);
+    sandboxDoc.head.innerHTML = '<base href="about:srcdoc#old">';
+    for (const fragment of ["#", "#ToP", "#caf%C3%A9", "#café"]) {
+      dynHash.setAttribute("href", fragment);
+      fakeLocation.assign.mockClear();
+      click(dynHash);
+      click(dynHash);
+      const url = "about:srcdoc" + fragment;
+      expect(fakeLocation.assign.mock.calls).toEqual([[url], [url]]);
+    }
 
     // Explicit target="_blank" and external links are not intercepted.
     expect(click(sandboxDoc.getElementById("dyn-explicit")!).defaultPrevented).toBe(false);
