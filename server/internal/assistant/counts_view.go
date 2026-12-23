@@ -7,9 +7,13 @@ import (
 	"encoding/json"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,6 +29,61 @@ import (
 // keys and held reasons. This file adds the view's place in this run: its epoch, rev, as_of and
 // build, and when it is told. The view's to-dos count is the to-do list's own (countsTodos): the counts
 // GET /api/v1/todos answers, kept from the last whole-list read.
+
+// sessionTitle is an agent's title for people before it is clipped (task_close_work.go).
+var sessionTitle = fleetlive.SessionTitle
+
+// liveState is what the live loop's rounds keep in the root: the counts view's and the trays' tellers, and the
+// lazily made fleet-live component.
+type liveState struct {
+	component atomic.Pointer[fleetlive.Component]
+
+	mu         sync.Mutex
+	countsTold bool
+	counts     countsTeller
+	trays      traytell.Teller
+}
+
+func (s *Service) fleetLive() *fleetlive.Component {
+	l := &s.fleet.live
+	if c := l.component.Load(); c != nil {
+		return c
+	}
+	l.component.CompareAndSwap(nil, assembly.NewFleetLive(s, assembly.FleetLivePorts{
+		Computers: func() ports.Devices { return s.devs },
+		Cutoffs:   func() map[[2]string]time.Time { return s.supersededCutoffs() },
+		DecoratedInto: func(machine string, buf []proto.Session, cutoffs map[[2]string]time.Time) []proto.Session {
+			return s.decoratedInto(machine, buf, inventoryOption{round: &roundCutoffs{m: cutoffs}})
+		},
+		FleetMachines: func() []fleetlive.Machine {
+			machines := s.fleetMachines()
+			out := make([]fleetlive.Machine, len(machines))
+			for i, m := range machines {
+				out[i] = fleetlive.NewMachine(m.ID, m.Name)
+			}
+			return out
+		},
+		FleetOn: s.fleetOn,
+		ForgetCountsTold: func() {
+			l.mu.Lock()
+			l.countsTold = false
+			l.mu.Unlock()
+		},
+		HideAgentIntroducedUnread: s.hideAgentIntroducedUnread,
+		Hub:                       func() ports.Hub { return s.hub },
+		MachineName:               s.machineName,
+		MutedAs:                   s.mutedAs,
+		PruneRemovedFoldMachines:  s.pruneRemovedFoldMachines,
+		TellCounts:                s.tellCounts,
+		TellTrays:                 s.tellTrays,
+		TodoCounts:                l.counts.todos.kept,
+		TurnStarts:                func() func(key string) time.Time { return s.turnsBook().StartOf },
+		VisiblePendingCards: func(cutoffs map[[2]string]time.Time) ([]proto.Interaction, map[string]bool) {
+			return s.visiblePendingCards(inventoryOption{round: &roundCutoffs{m: cutoffs}})
+		},
+	}))
+	return l.component.Load()
+}
 
 // countsTeller is what the live loop keeps of the counts view between rounds: this run's epoch, the rev of the last
 // view made, its counts and totals as JSON (to tell a new view from a repeat) and the view as told. A view goes up a
@@ -102,16 +161,15 @@ func (s *Service) tellTrays(agents, quiet []fleetlive.Input, ixs []proto.Interac
 	t.mu.Unlock()
 	cfg := s.settings(ctx)
 	in := assistantwire.TrayInput{Main: wireids.ConversationID(cfg.Main), BackgroundSupervisor: wireids.SessionID(cfg.BackgroundSupervisor), Interactions: ixs, Now: time.Now()}
-	var sessions []*proto.Session
-	for _, a := range slices.Concat(agents, quiet) {
-		sessions = append(sessions, a.Session)
-	}
 	plans := func(ids []string) []byte {
+		if st := s.store(); st != nil { // a plan is decoded again only once its row changed (#34657)
+			return traytell.PlanJSON(ctx, &s.fleet.live.trays, ids, st.TaskPlansByID, planFromRow)
+		}
 		plans, _ := s.taskPlanMap(ctx, ids)
 		b, _ := json.Marshal(plans)
 		return b
 	}
-	for _, ev := range s.fleet.live.trays.Round(gen, rows, plans, in, sessions, zoneOf(cfg.Timezone)) {
+	for _, ev := range s.fleet.live.trays.Round(gen, rows, plans, in, traytell.Sessions(agents, quiet), zoneOf(cfg.Timezone)) {
 		s.conversationEvent(ctx, string(ev.Conversation), assistantwire.ConversationTrayEvent{Type: assistantwire.ConversationTrayChanged, Conversation: ev.Conversation, Tray: ev.Tray})
 	}
 }
@@ -126,9 +184,9 @@ func (s *Service) tellTrays(agents, quiet []fleetlive.Input, ixs []proto.Interac
 type countsTodos struct {
 	mu      sync.Mutex
 	counts  opt.Option[assistantwire.TodoCounts]
-	rows    []byte // the list's rows as GET /api/v1/todos sends them, for the conversations' trays (tellTrays)
-	gen     uint64 // the {"type":"todos"} gone out when the kept counts' to-dos were read (todoViewGen)
-	failing bool   // the last recount could not read the list: its failure is logged once, until a count is kept
+	rows    func() []byte // lazily encoded list rows for the trays, for one new generation (tellTrays)
+	gen     uint64        // the {"type":"todos"} gone out when the kept counts' to-dos were read (todoViewGen)
+	failing bool          // the last recount could not read the list: its failure is logged once, until a count is kept
 
 	armed bool                            // a recount waits for todosCountSettle or reads the list: one at a time
 	timer *time.Timer                     // its real-clock timer, while it waits
@@ -151,15 +209,17 @@ func (t *countsTodos) kept() opt.Option[assistantwire.TodoCounts] {
 // out (taken before they were read, todoViewGen), for the counts view, and has the live loop make the view again (one
 // whose counts did not change tells nothing). Counts of to-dos read before the kept ones' last push are older and
 // change nothing.
-func (s *Service) todosCounted(gen uint64, p todoProjection, list []listedTodo) {
-	counts := p.counts()
-	rows, _ := json.Marshal(list) // none on a failure: the trays keep what they told
+func (s *Service) todosCounted(gen, writes uint64, p todoProjection, list []listedTodo) {
+	list = slices.Clone(list)                                   // the HTTP row pass still annotates its slice after this read; the lazy encode reads this copy
+	rows := traytell.CachedRows(&s.fleet.live.trays, gen, list) // one process-wide snapshot per to-do generation
 	t := &s.fleet.live.counts.todos
 	t.mu.Lock()
-	older := gen < t.gen
+	s.trevision.publish.Lock()
+	older := gen < t.gen || writes != s.trevision.writes.Load()
 	if !older {
-		t.counts, t.gen, t.failing, t.rows = opt.Some(counts), gen, false, rows
+		t.counts, t.gen, t.failing, t.rows = opt.Some(p.counts()), gen, false, rows
 	}
+	s.trevision.publish.Unlock()
 	t.mu.Unlock()
 	if !older {
 		s.fleetLive().LiveChanged(false)

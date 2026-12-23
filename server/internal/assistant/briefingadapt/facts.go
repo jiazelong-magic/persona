@@ -7,6 +7,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/todohandoff"
+	"github.com/nwverse/persona/server/internal/entityref"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -43,6 +45,10 @@ const (
 // FleetWait is how many seconds a run waits for the pending cards to be read after a restart (FleetUp) before it works
 // out its facts without them.
 var FleetWait = 20
+
+// setupTimeout bounds optional setup-suggestion computation so a slow lookup degrades
+// to skipping setup suggestions instead of exhausting the briefing dispatch context.
+var setupTimeout = 10 * time.Second
 
 func (r *Runner) FactsAt(ctx context.Context, now time.Time, self string) *modapi.BriefSnapshot {
 	facts, truncated := r.snapshotAt(ctx, now, self)
@@ -119,9 +125,17 @@ func (r *Runner) Prepare(ctx context.Context, task modapi.BriefTaskInfo, now tim
 	f, truncated := r.snapshotAt(ctx, now, task.ID)
 	run := &modapi.BriefRun{Facts: f, Label: task.Label, FallbackLabel: task.FallbackLabel}
 	f.Contributions = task.Contributions
-	if r.tasks != nil {
+	if r.tasks != nil && ctx.Err() == nil {
 		// The week's block is marked told when the run ends normally (Reached).
-		f.Setup = r.tasks.SetupFor(ctx, now, f.Loc, f.Lang, f.Web)
+		setupCtx, cancel := context.WithTimeout(ctx, setupTimeout)
+		setup := r.tasks.SetupFor(setupCtx, now, f.Loc, f.Lang, f.Web)
+		if setupCtx.Err() != nil {
+			r.logf("briefing: setup suggestions skipped: %v", setupCtx.Err())
+			f.Setup = nil
+		} else {
+			f.Setup = setup
+		}
+		cancel()
 	}
 	decision, err := call.prepare(ctx, f, false, truncated)
 	if err != nil {
@@ -213,7 +227,9 @@ func (r *Runner) ModelText(f *modapi.BriefSnapshot) string {
 	b.ProgressTotal, b.Leaders = f.ProgressTotal, f.Leaders
 	b.Directions, b.DisabledRoutines = f.Directions, f.DisabledRoutines
 	b.InboxWaiting, b.InboxDue = f.InboxWaiting, f.InboxDue
-	b.Briefs, b.BriefsDone, b.Day = f.Briefs, f.BriefsDone, f.Day
+	b.Briefs = r.projectBriefTasksForHuman(f.Briefs)
+	b.BriefsDone = r.projectBriefTasksForHuman(f.BriefsDone)
+	b.Day = f.Day
 	b.Setup = f.Setup.Lines()
 	b.Captures = f.Captures
 	if len(f.DeferredSupervision) > 0 {
@@ -233,6 +249,43 @@ func (r *Runner) ModelText(f *modapi.BriefSnapshot) string {
 		text += "\n" + incomplete(f.Lang)
 	}
 	return text
+}
+
+// ProjectHandoffForHuman formats a sub-agent or stage report for human-facing briefings while
+// keeping raw machine evidence/IDs out and logging anonymous internal-key leak counts when detected.
+func (r *Runner) ProjectHandoffForHuman(summary string, evidence []string, refs []entityref.Ref) (string, int) {
+	human, leaks := todohandoff.ProjectReportForHuman(summary, evidence, refs)
+	if leaks > 0 && r != nil && r.logf != nil {
+		r.logf("briefing: visiblewrite handoff internal_key_leaks=%d", leaks)
+	}
+	return human, leaks
+}
+
+func (r *Runner) projectBriefTasksForHuman(tasks []modapi.BriefTask) []modapi.BriefTask {
+	if len(tasks) == 0 {
+		return tasks
+	}
+	var out []modapi.BriefTask
+	totalLeaks := 0
+	for i, t := range tasks {
+		words, wLeaks := todohandoff.ProjectBriefWordsForHuman(t.Words)
+		nowText, nLeaks := todohandoff.ProjectBriefLineForHuman(t.Now)
+		totalLeaks += wLeaks + nLeaks
+		if words != t.Words || nowText != t.Now {
+			if out == nil {
+				out = slices.Clone(tasks)
+			}
+			out[i].Words = words
+			out[i].Now = nowText
+		}
+	}
+	if totalLeaks > 0 && r != nil && r.logf != nil {
+		r.logf("briefing: visiblewrite handoff internal_key_leaks=%d", totalLeaks)
+	}
+	if out != nil {
+		return out
+	}
+	return tasks
 }
 
 func (r *Runner) confirmationSummary(lang string, c modapi.BriefConfirmations) string {
@@ -270,22 +323,24 @@ func (r *Runner) CountsIn(f *modapi.BriefSnapshot, lang string) string {
 	return strings.Join(parts, r.prompts.Translate(lang, "assistant-briefing.count_sep", nil))
 }
 
-// Push is the text of the finished push of the routine run that conversation session is on: the counts Persona worked
-// out, "" when it is on none or its counts were said already. report: the turn is the one a scheduled run started, not
-// a message the owner sent into the conversation later. With that push the briefing has reached the owner: the
-// decisions that waited for one are no longer held (delivery.MarkListed).
-func (r *Runner) Push(session, lang string, report bool) string {
-	if !report {
-		return ""
+// ClaimPush reports the counts, the receipt for the hub callback and whether
+// the caller must suppress even an ordinary completion push for this turn.
+func (r *Runner) ClaimPush(session, lang string, report bool) (counts, receipt string, suppress bool) {
+	if r == nil || !report {
+		return "", "", false
 	}
-	run := r.book.takePush(session)
-	if run == nil || !r.delivery.admit("push", run.occurrence) {
-		return ""
+	run, duplicate := r.book.takePush(session)
+	if run == nil {
+		return "", "", duplicate
+	}
+	key := r.admit("push", run.occurrence)
+	if key == "" {
+		return "", "", true
 	}
 	if r.delivery.listed != nil {
 		r.delivery.listed(run.Facts)
 	}
-	return r.CountsIn(run.Facts, lang)
+	return r.CountsIn(run.Facts, lang), key, false
 }
 
 // Reached: the turn of the routine run that conversation session is on ended normally (watchScheduledRun). Its `brief`

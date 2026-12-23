@@ -1,14 +1,13 @@
 package assistant
 
 import (
-	"context"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/turnerr"
 )
 
 // ---- consecutive gateway and upstream failure visibility (#13372) ----
@@ -59,24 +58,7 @@ func (u upstreamStreak) holdsRow(c proto.Session) bool {
 
 // gatewayOrUpstreamTurnFailure returns the turn's gateway or upstream error, including an exhausted account pool.
 func gatewayOrUpstreamTurnFailure(c proto.Session) (string, bool) {
-	if proto.SilentTurnKind(c.TurnErrorKind) || c.TurnErrorKind == proto.TurnErrorUsageLimit ||
-		c.TurnErrorKind == proto.TurnErrorUnrecoverable {
-		return "", false
-	}
-	text, _ := latestTurnError(c)
-	if text == "" || proto.UnrecoverableTurnErrorCode(text) != "" {
-		return "", false
-	}
-	switch turnErrorCode(text) {
-	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorRateLimited,
-		proto.TurnErrorToolSearchUnsupported, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge,
-		proto.TurnErrorContextTooLong:
-		return "", false
-	}
-	if !modelretry.GatewayOrUpstreamFailure(text) {
-		return "", false
-	}
-	return text, true
+	return turnerr.GatewayOrUpstreamTurnFailure(c)
 }
 
 // noteUpstreamRow updates the hub's consecutive gateway/upstream streak for a raw session row from machine. Working rows
@@ -131,25 +113,6 @@ func (s *Service) noteUpstreamRow(machine string, c proto.Session, now time.Time
 		turnErr: strings.TrimSpace(c.TurnError),
 		count:   n,
 		at:      now,
-	}
-}
-
-// noteCapacityRow updates short-lived per-model capacity cooldowns from stopped session rows
-// and clears them after a clean completed reply, without mutating hard launcher health.
-func (s *Service) noteCapacityRow(machine string, c proto.Session, now time.Time) {
-	if c.Launcher == "" || c.Model == "" {
-		return
-	}
-	if c.Status != proto.StatusDone && c.Status != proto.StatusIdle {
-		return
-	}
-	errText, _ := latestTurnError(c)
-	if errText == "" && c.LastText != "" {
-		s.models().ClearModelCapacityCooldown(context.Background(), machine, c.Launcher, c.QuotaScope(), c.Model, c.UpdatedAt)
-		return
-	}
-	if errText != "" && models.IsCapacityUnavailableSession(c, errText) {
-		s.models().RecordModelCapacityCooldownAt(context.Background(), machine, c.Launcher, c.QuotaScope(), c.Model, c.SessionID, errText, c.UpdatedAt, now)
 	}
 }
 

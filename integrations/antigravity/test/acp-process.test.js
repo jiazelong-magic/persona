@@ -292,13 +292,15 @@ describe('ACP session recovery', () => {
   it('keeps valid capacity changes local to the reporting session', () => {
     const client = new AgyAcpClient()
     client.proc = {}
-    client.loadedSessions.set('first', { mcpKey: '[]' })
+    const loaded = { mcpKey: '[]' }
+    client.loadedSessions.set('first', loaded)
     const changed = []
     client.on('contextWindowChanged', (id) => changed.push(id))
     const report = (sessionId, size) => client._onMessage({
       method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used: 17, size } },
     }, client.proc)
     report('first', 524288)
+    assert.equal(client.loadedSessions.get('first'), loaded, 'usage_update must update existing loaded session in place')
     for (const size of [524288, -1, 1.5, '64000', 2 ** 31, null]) report('first', size)
     assert.deepEqual(client.loadedSessions.get('first'), { mcpKey: '[]', contextWindow: 524288 })
     report('second', 131072)
@@ -361,6 +363,59 @@ describe('ACP session recovery', () => {
     client.loadedSessions.set('s1', true)
     await assert.rejects(client.prompt('s1', []), /quota exhausted/)
     assert.equal(client.loadedSessions.has('s1'), true)
+  })
+
+  it('logs only the allowed fields from a correlated ACP stage error', async () => {
+    const logs = []
+    const client = new AgyAcpClient({ log: line => logs.push(line) })
+    client.proc = {}
+    client.ready = true
+    client.availableModels = [{ id: 'test-model' }]
+    client.loadedSessions.set('s1', { acpModel: 'test-model' })
+    client._send = ({ id }) => client._onMessage({
+      id, error: {
+        code: -32000, message: 'Private input and Private credential',
+        data: { error: { code: 'MODEL_NOT_FOUND' }, input: 'Private input', credential: 'Private credential' },
+      },
+    }, client.proc)
+    for (const [stage, params, model] of [
+      ['session/new', {}, null],
+      ['session/resume', { sessionId: 's1' }, 'test-model'],
+      ['session/set_model', { sessionId: 's1', modelId: 'test-model' }, 'test-model'],
+      ['session/prompt', { sessionId: 's1', prompt: ['Private input'] }, 'test-model'],
+    ]) {
+      await assert.rejects(client.call(stage, params), error => error.resourceError === 'model_not_found' && !error.sessionRetry)
+      assert.deepEqual(JSON.parse(logs.at(-1)), {
+        event: 'agy_acp_error', stage, model, resource_error: 'model_not_found',
+        rpc_code: -32000, not_executed: stage !== 'session/prompt',
+      })
+    }
+    assert.doesNotMatch(logs.join('\n'), /Private input|Private credential/)
+    assert.equal(client.loadedSessions.has('s1'), true)
+  })
+
+  it('never uses a local error or a cancelled prompt as a session replay receipt', async () => {
+    const client = new AgyAcpClient()
+    client.proc = { stdin: { writable: true } }
+    client.ready = true
+    client._send = () => { throw new Error('Invalid session') }
+    await assert.rejects(client.prompt('s1', []), error => error.invalidSession && !error.sessionRetry)
+    client._send = ({ id }) => {
+      if (id === undefined) return
+      client.notify('session/cancel', { sessionId: 's1' })
+      client._onMessage({ id, error: { code: -32000, message: 'Invalid session' } }, client.proc)
+    }
+    await assert.rejects(client.prompt('s1', []), error => error.invalidSession && !error.sessionRetry)
+  })
+
+  it('accepts a correlated structured session refusal with explicit non-delivery', async () => {
+    const client = new AgyAcpClient()
+    client.proc = {}
+    client.ready = true
+    client._send = ({ id }) => client._onMessage({
+      id, error: { code: -32000, message: 'Request refused', data: { reason: 'INVALID_SESSION', delivered: 'none' } },
+    }, client.proc)
+    await assert.rejects(client.prompt('s1', []), error => error.sessionRetry === true)
   })
 
   it('ignores JSON null, primitive, and array stdout frames without crashing the companion', TIMEOUT, async (t) => {

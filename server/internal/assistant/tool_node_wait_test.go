@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 	"io"
 	"net"
 	"strings"
@@ -15,23 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// silentNodeHub passes the methods in silent to a real RPC connection whose other end reads every request and never
-// answers: a computer that still reads as connected while its node no longer responds (#13196).
-type silentNodeHub struct {
-	Hub
-	peer   *rpc.Peer
-	silent map[string]bool
-}
-
-func (h *silentNodeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if !h.silent[p.Method] {
-		return h.Hub.DeviceCall(ctx, p)
-	}
-	var out json.RawMessage
-	err := h.peer.Call(ctx, p.Method, p.Params, &out)
-	return out, err
-}
 
 // connectedSilentNode is an open connection to a node that never answers: the caller's side of it.
 func connectedSilentNode(t *testing.T) *rpc.Peer {
@@ -51,8 +35,17 @@ func TestToolNodeCallsToASilentNodeEnd(t *testing.T) {
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	h := &silentNodeHub{Hub: f, peer: connectedSilentNode(t),
-		silent: map[string]bool{DeviceSessionItems: true, DeviceSessionSend: true, "session.interrupt": true}}
+	// The hub passes the methods in silent to a real RPC connection whose other end reads every request and never
+	// answers: a computer that still reads as connected while its node no longer responds (#13196).
+	peer, silent := connectedSilentNode(t), map[string]bool{DeviceSessionItems: true, DeviceSessionSend: true, "session.interrupt": true}
+	h := &hubOver{Hub: f, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+		if !silent[p.Method] {
+			return f.DeviceCall(ctx, p)
+		}
+		var out json.RawMessage
+		err := peer.Call(ctx, p.Method, p.Params, &out)
+		return out, err
+	}}
 	s := newQuietServiceOnHub(t, f, nil, shortSuperviseTimings, Options{Hub: h})
 	const bound = 100 * time.Millisecond // covers the pipe write: a send or interrupt not sent at all has another error
 	s.toolNodeWait = map[string]time.Duration{DeviceSessionItems: bound / 2, DeviceSessionSend: bound, "session.interrupt": bound}
@@ -101,7 +94,7 @@ func TestNodeSilentErrorSaysTheLastReport(t *testing.T) {
 	d.add("mini", "Mac mini")
 	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
 	err := s.nodeSilent("mini", DeviceSessionItems, context.DeadlineExceeded)
-	if got := err.Error(); !strings.Contains(got, "the node on Mac mini did not answer within 20s") || !strings.Contains(got, "last report was 27 min ago") {
+	if got := err.Error(); !strings.Contains(got, "the node on Mac mini did not answer within 45s") || !strings.Contains(got, "last report was 27 min ago") {
 		t.Fatalf("error: %q", got)
 	}
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrNotSent) || !sendUnknown(err) {
@@ -117,4 +110,14 @@ func TestNodeSilentErrorSaysTheLastReport(t *testing.T) {
 	if got := s.nodeSilent("gone", DeviceSessionItems, context.DeadlineExceeded).Error(); !strings.Contains(got, "no report from it is known") {
 		t.Fatalf("error without a sample: %q", got)
 	}
+}
+
+func (s *Service) nodeSilent(device, method string, err error) error {
+	lastReport := time.Duration(-1)
+	if s.devs != nil {
+		if _, sample, _ := s.devs.MachineResources(device); sample != nil && !sample.ObservedAt().IsZero() {
+			lastReport = max(time.Since(sample.ObservedAt()), 0)
+		}
+	}
+	return toolnodewait.NewSilentError(err, s.machineName(device), method, s.toolNodeWait, lastReport)
 }

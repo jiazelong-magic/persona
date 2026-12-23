@@ -25,7 +25,8 @@ import { DeleteSessionDialog, RenameDialog } from "../chat/SessionDialogs";
 import { lazyDialog } from "../LazyOverlay";
 import { NoComputers, useAddComputer } from "../machines/AddComputerEntry";
 import { HISTORY_ICON } from "../SidebarParts";
-import { unreadShown } from "../SidebarRows";
+import { unreadShown } from "../../lib/session-unread";
+import { AGENT_FILTER_GROUP_CLASS, agentFilterChipClass, AgentFilterChipFace } from "./AgentsAtoms";
 import {
   AGENTS_DIR_FILTERS,
   AGENTS_DIR_NEW_AGENT,
@@ -101,15 +102,15 @@ export function AgentsDirectory({
   const sessions = useMemo(() => {
     const merged = new Map<string, Session>();
     for (const s of pagedSnap.rows) {
-      if (!s.assistant) merged.set(sessionKey(s), s);
+      if (!s.assistant || s.listed_in_agents) merged.set(sessionKey(s), s);
     }
     if (fullSessions) {
       for (const s of fullSessions) {
-        if (!s.assistant) merged.set(sessionKey(s), s);
+        if (!s.assistant || s.listed_in_agents) merged.set(sessionKey(s), s);
       }
     }
     for (const s of storeSessions) {
-      if (!s.assistant) merged.set(sessionKey(s), s);
+      if (!s.assistant || s.listed_in_agents) merged.set(sessionKey(s), s);
     }
     const list = [...merged.values()];
     list.sort((a, b) => {
@@ -184,30 +185,24 @@ export function AgentsDirectory({
             {t("paged-agents.count", { count: totalCount })}
           </span>
           {dirPlacements.showFilters && sessions.length > 0 && (
-            <div role="group" aria-label={t("agentspage.title")} data-ui-placement={AGENTS_DIR_FILTERS} className="inline-flex flex-wrap items-center gap-1 rounded-full bg-inset p-0.5 shadow-hairline">
+            <div role="group" aria-label={t("agentspage.title")} data-ui-placement={AGENTS_DIR_FILTERS} className={AGENT_FILTER_GROUP_CLASS}>
               {filterChips.filter((c) => c.show).map((chip) => {
                 const selected = effectiveFilter === chip.id;
                 return (
-                  /* ui-placement-ok: projected core/agents.directory-filters chip */
+                  /* projected core/agents.directory-filters chip */
                   <button
                     key={chip.id}
                     type="button"
                     data-dir-filter={chip.id}
                     aria-pressed={selected}
                     onClick={() => setFilter(chip.id)}
-                    className={cx(
-                      "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-label font-medium whitespace-nowrap transition-colors",
-                      selected
-                        ? "bg-surface text-ink shadow-btn"
-                        : "text-ink-2 hover:bg-hover hover:text-ink",
-                    )}
+                    className={agentFilterChipClass(selected)}
                   >
-                    <span>{chip.label}</span>
-                    {chip.id !== "all" && chip.count > 0 && (
-                      <span className={cx("tabular-nums", chip.id === "needs" ? "font-semibold text-status-needs-ink" : "text-ink-3")}>
-                        {chip.count}
-                      </span>
-                    )}
+                    <AgentFilterChipFace
+                      label={chip.label}
+                      count={chip.id === "all" ? 0 : chip.count}
+                      urgent={chip.id === "needs"}
+                    />
                   </button>
                 );
               })}
@@ -220,7 +215,7 @@ export function AgentsDirectory({
           {dirPlacements.toolbarOrder.map((id) => {
             if (id === AGENTS_DIR_TERMINAL_HISTORY) {
               return (
-                /* ui-placement-ok: projected core/agents.directory-terminal-history button */
+                /* projected core/agents.directory-terminal-history button */
                 <Button
                   key={id}
                   tone="secondary"
@@ -236,7 +231,7 @@ export function AgentsDirectory({
             }
             if (id === AGENTS_DIR_NEW_AGENT) {
               return (
-                /* ui-placement-ok: projected core/agents.directory-new-agent button */
+                /* projected core/agents.directory-new-agent button */
                 <Button
                   key={id}
                   tone="primary"
@@ -252,7 +247,7 @@ export function AgentsDirectory({
             }
             if (id === AGENTS_DIR_NEW_TERMINAL && panes) {
               return (
-                /* ui-placement-ok: projected core/agents.directory-new-terminal button */
+                /* projected core/agents.directory-new-terminal button */
                 <Button
                   key={id}
                   tone="secondary"
@@ -268,7 +263,7 @@ export function AgentsDirectory({
             }
             if (id === AGENTS_DIR_SHELL && panes) {
               return (
-                /* ui-placement-ok: projected core/agents.directory-shell button */
+                /* projected core/agents.directory-shell button */
                 <Button
                   key={id}
                   tone="secondary"
@@ -293,7 +288,7 @@ export function AgentsDirectory({
           <p className="text-card-title font-medium text-ink">{t("agentspage.dir_empty_title")}</p>
           <p className="mx-auto mt-1.5 max-w-md text-meta text-ink-3">{t("agentspage.dir_empty_body")}</p>
           <div className="mt-4 flex justify-center">
-            {/* ui-placement-ok: host-protected empty-state primary creation CTA */}
+            {/* host-protected empty-state primary creation CTA */}
             <Button tone="primary" icon="plus" onClick={onNewAgent} className="rounded-control whitespace-nowrap">
               {t("agentspage.new_agent")}
             </Button>
@@ -303,7 +298,7 @@ export function AgentsDirectory({
         <div className="rounded-card bg-surface px-5 py-8 text-center shadow-hairline">
           <p className="text-meta text-ink-2">{t("agentspage.dir_filter_empty")}</p>
           <div className="mt-3 flex justify-center">
-            {/* ui-placement-ok: host-protected reset button for empty filtered list */}
+            {/* host-protected reset button for empty filtered list */}
             <Button tone="secondary" size="sm" onClick={() => setFilter("all")} className="rounded-control whitespace-nowrap">
               {t("agentspage.dir_filter_all")}
             </Button>
@@ -329,7 +324,6 @@ export function AgentsDirectory({
             const preview = rawPreview && !rawPreview.lead && fallbackPreview && rawPreview.text === stateName(st)
               ? undefined
               : rawPreview;
-            const hasPreview = Boolean(preview?.lead || preview?.text || fallbackPreview);
             const isActive = activeSessionKey === key;
             const sessionHref = href({ name: "session", mid: s.machine_id, sid: s.session_id });
 
@@ -370,7 +364,7 @@ export function AgentsDirectory({
                       </span>
                     )}
                     {s.todo?.title && (
-                      <span className="inline-flex max-w-48 items-center truncate rounded-full bg-field px-2 py-0.5 text-submeta text-ink-2">
+                      <span className="inline-block max-w-full sm:max-w-48 truncate align-middle rounded-full bg-field px-2 py-0.5 text-submeta text-ink-2">
                         {s.todo.title}
                       </span>
                     )}
@@ -392,7 +386,7 @@ export function AgentsDirectory({
                     )}
                   </div>
 
-                  <p className={cx("mt-1.5 truncate text-meta", hasPreview ? "text-ink-3" : "text-ink-3/70")}>
+                  <p className="mt-1.5 truncate text-meta text-ink-3">
                     {preview ? (
                       <>
                         {preview.lead && (
@@ -410,7 +404,7 @@ export function AgentsDirectory({
                   {s.updated_at && (
                     <When at={s.updated_at} className="hidden text-submeta whitespace-nowrap text-ink-3 sm:inline" />
                   )}
-                  {/* ui-placement-ok: host-protected row overflow trigger */}
+                  {/* host-protected row overflow trigger */}
                   <IconButton
                     icon="more"
                     size={28}
@@ -429,7 +423,7 @@ export function AgentsDirectory({
 
       {paged && pagedSnap.hasMore && (
         <div className="mt-4 flex justify-center">
-          {/* ui-placement-ok: host-protected pagination button */}
+          {/* host-protected pagination button */}
           <Button
             tone="secondary"
             size="sm"

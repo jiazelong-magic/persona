@@ -28,6 +28,15 @@ it("counts a shared task and its mirrored approval once alongside separate direc
   expect(counts).toEqual({ needs_you: 3, running: true, user_check: 1 });
 });
 
+it("counts a child request and its main chat mirror once, including in a visible direction", () => {
+  const todo = { id: "parent", title: "Garden", created_at: "", updated_at: "" };
+  const parent = { kind: "task" as const, key: "task:parent", todo, status: "needs_you" as const, asks: [], countsOpen: true };
+  const waiting = [{ ...parent, steps: [{ ...parent, key: "task:garden", todo: { ...todo, id: "garden" }, asks: [approval] }] }];
+  const ownAsks = [{ ...approval, id: "copy", session_id: "main", mirror_of: approval.id }];
+  expect(mainDirectionCounts(undefined, { waiting, ownAsks, count: 1 }).needs_you).toBe(1);
+  expect(mainDirectionCounts(secretary, { waiting, ownAsks, count: 1 }).needs_you).toBe(2);
+});
+
 it("uses the older main session's scalar when individual waiting cards are unavailable", () => {
   const waiting = { waiting: [], ownAsks: [], count: 3 };
   expect(mainDirectionCounts(undefined, waiting)).toEqual({ needs_you: 3, running: false });
@@ -47,5 +56,19 @@ it("keeps ordinary chat tasks and plans in their sidebar homes while the main tr
     ownAsks: [{ ...approval, machine_id: "hub", session_id: "main", id: "main-copy", mirror_of: approval.id }],
     count: 4,
   }, [conversation]);
+  expect(counts.needs_you).toBe(1);
+});
+
+it("removes a filed Agent and its mirrored request before applying a scalar secretary count", () => {
+  const session = { machine_id: approval.machine_id, session_id: approval.session_id, title: "Planters", status: "blocked", state: "needs_you" as const, cwd: "/" };
+  const visible = { ...secretary, id: "garden-chat", secretary: undefined, tasks: [], sessions: [{ ...session, source: "leader" }] };
+  const counts = mainDirectionCounts({ ...secretary, tasks: [], counts: { ...secretary.counts, needs_you: 1 } }, {
+    waiting: [{ kind: "agent", key: "agent:garden", session, asks: [approval] }],
+    ownAsks: [
+      { ...approval, machine_id: "hub", session_id: "main", id: "copy", mirror_of: approval.id },
+      { ...approval, machine_id: "hub", session_id: "main", id: "secretary" },
+    ],
+    count: 3,
+  }, [visible]);
   expect(counts.needs_you).toBe(1);
 });

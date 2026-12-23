@@ -336,7 +336,7 @@ test('4. CoreTasksView assigns selectedTaskId/Manager before loadTaskDetail, ski
   );
   assert.match(
     coreTasksSrc,
-    /private openInitialTaskDetail\([\s\S]*?this\.selectedTaskId = this\.initialTaskId;\s*this\.selectedTaskManager = targetManager;\s*void this\.loadTaskDetail\(this\.initialTaskId,\s*targetManager\);/
+    /private openInitialTaskDetail\([\s\S]*?this\.selectTask\(this\.initialTaskId, targetManager\);\s*void this\.loadTaskDetail\(this\.initialTaskId,\s*targetManager\);/
   );
   assert.match(coreTasksSrc, /aboutToAppear\(\):\s*void\s*\{[\s\S]*?this\.openInitialTaskDetail\(true\);/);
   assert.match(coreTasksSrc, /onInitialTaskChanged\(\):\s*void\s*\{[\s\S]*?this\.openInitialTaskDetail\(true\);/);
@@ -361,7 +361,7 @@ test('6. VerifyDrawerSheet hides Return when !hasLiveBriefRoute() and decisionOu
   );
 });
 
-test('7. cross-client-tracking.yaml reflects promoted Wave 40 shipped entries, tasks-kernel Wave 40B note, and gap labeled-task-deliverables', () => {
+test('7. cross-client-tracking.yaml reflects promoted Wave 40 shipped entries, Core Tasks graduation, and gap labeled-task-deliverables', () => {
   const yamlText = readRepo('spec/cross-client-tracking.yaml');
   const extractHarmonyBlock = (id) => {
     const start = yamlText.indexOf(`- id: ${id}`);
@@ -389,11 +389,13 @@ test('7. cross-client-tracking.yaml reflects promoted Wave 40 shipped entries, t
   }
 
   const tasksBlock = extractHarmonyBlock('tasks-kernel');
-  assert.match(tasksBlock, /status:\s*experiment/);
+  assert.match(tasksBlock, /status:\s*shipped/);
+  assert.match(tasksBlock, /tasks_contracts_v1/);
+  assert.match(tasksBlock, /tasks_write_routes_v1/);
   assert.match(tasksBlock, /CoreTaskIdle/);
   assert.match(tasksBlock, /directDetailOnly/);
   assert.match(tasksBlock, /#25612/);
 
   const labeledBlock = extractHarmonyBlock('labeled-task-deliverables');
-  assert.match(labeledBlock, /status:\s*gap/);
+  assert.match(labeledBlock, /status:\s*(experiment|shipped)/);
 });

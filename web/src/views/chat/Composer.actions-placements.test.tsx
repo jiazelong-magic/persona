@@ -21,19 +21,20 @@ import {
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
+  uIPlacementSlotID,
   type UIPlacementBucket,
   type UIPlacementOwnerRef,
 } from "../../lib/ui-placements-wire";
-import { Composer, type Outgoing } from "./Composer";
+import { Composer, type Outgoing } from "../shell/chat/Composer";
 import {
   COMPOSER_ACTIONS_DEFAULTS,
   COMPOSER_ACTIONS_ENTRY_IDS,
   COMPOSER_ACTIONS_REGION,
 } from "./composer-actions-placements";
 import { isMenuAction, resolveComposerLayout } from "./composer-layout/resolve";
-import { ComposerLayout, ComposerStatus } from "./composer-layout/host";
+import { ComposerLayout, ComposerStatus } from "../shell/chat/composer-layout/host";
 import * as panel from "../../lib/panel";
-import { AgentStatusLine } from "./AgentStatusLine";
+import { AgentStatusLine } from "../shell/chat/AgentStatusLine";
 import { COMPOSER_SAVED_PROMPTS_REGION, savedPromptPlacementID } from "./composer-saved-prompt-placements";
 import { ContextMeter } from "./ContextMeter";
 
@@ -647,6 +648,30 @@ describe("Composer + ComposerPanel + ContextMeter live `core/composer.actions` i
     expect(openGit).toHaveBeenCalledWith(expect.objectContaining({ kind: "git", cwd: "/repo" }));
   });
 
+  it.each(["hidden", "more", "pinned"] as const)("projects the busy-turn switch exactly once when enabled (%s)", async (visibility) => {
+    const id = uIPlacementID("core/composer.follow-up-mode");
+    installMockHub({ getPublic: () => makePublicSnapshot({ overrides: [{
+      scope: uIPlacementScope("web:regular"), region_id: COMPOSER_ACTIONS_REGION, entries: [{ id, visibility }],
+    }] }) });
+    await connectHub(true);
+    const onToggle = vi.fn();
+    await act(async () => root.render(
+      <Composer draftKey="m1/s1" placeholder="Message…" onSend={async () => true} working deliveryMode="queue"
+        followUpMode={{ steer: false, onToggle }} />,
+    ));
+    await flush();
+    const selector = `[data-ui-placement="${id}"]`;
+    expect(host.querySelectorAll(selector)).toHaveLength(visibility === "pinned" ? 1 : 0);
+    act(() => host.querySelector<HTMLButtonElement>("[data-composer-plus]")!.click());
+    await flush();
+    expect(host.querySelectorAll(selector)).toHaveLength(visibility === "hidden" ? 0 : 1);
+    expect(host.querySelectorAll(`[data-composer-overflow] ${selector}`)).toHaveLength(visibility === "more" ? 1 : 0);
+    if (visibility === "more") {
+      act(() => host.querySelector<HTMLButtonElement>(selector)!.click());
+      expect(onToggle).toHaveBeenCalledOnce();
+    }
+  });
+
   it("opens the model picker through + when every other action is hidden", async () => {
     installMockHub({ getPublic: () => makePublicSnapshot({ overrides: [{
       scope: uIPlacementScope("web:regular"), region_id: COMPOSER_ACTIONS_REGION,
@@ -826,5 +851,67 @@ describe("Composer + ComposerPanel + ContextMeter live `core/composer.actions` i
     await flush();
     expect(host.querySelector('[data-testid="permission-picker"]')).toBeNull();
     expect(host.querySelector('[data-testid="composer-send"]')).not.toBeNull();
+  });
+
+  it("renders arbitrary controls across in-composer-left and in-composer-right including module/voice/call while keeping Send fixed rightmost", async () => {
+    const regularScope = uIPlacementScope("web:regular");
+    const leftSlot = uIPlacementSlotID("in-composer-left");
+    const rightSlot = uIPlacementSlotID("in-composer-right");
+    const trailingRegion = uIPlacementRegionID("core/composer.trailing-actions");
+    const source = makePublicSnapshot();
+    source.effective = [
+      {
+        scope: regularScope,
+        region_id: COMPOSER_ACTIONS_REGION,
+        entries: [
+          { id: uIPlacementID("core/composer.model"), binding: { hosts: ["web"] }, visibility: "pinned", slot: leftSlot },
+          { id: uIPlacementID("core/composer.open-attachments"), binding: { hosts: ["web"] }, visibility: "pinned", slot: leftSlot },
+          { id: uIPlacementID("core/composer.permission-mode"), binding: { hosts: ["web"] }, visibility: "pinned", slot: rightSlot },
+        ],
+      },
+      {
+        scope: regularScope,
+        region_id: trailingRegion,
+        entries: [
+          { id: uIPlacementID("module/voice/call"), binding: { hosts: ["web"] }, visibility: "pinned", slot: leftSlot },
+        ],
+      },
+    ];
+
+    const plan = resolveComposerLayout(source, "regular");
+    await act(async () => {
+      root.render(
+        <ComposerLayout.Provider value={plan}>
+          <Composer
+            draftKey="m1/s-lr"
+            placeholder="Message…"
+            machineId="m1"
+            footer={<span data-testid="composer-footer-marker" />}
+            leading={<button type="button" data-testid="permission-picker">Perm</button>}
+            trailing={<button type="button" data-testid="model-pill">Model</button>}
+            action={{
+              placementId: "module/voice/call",
+              icon: "call",
+              name: "Voice call",
+              label: "Voice call",
+              primary: true,
+              onClick: () => {},
+              attributes: { "data-testid": "composer-voice" },
+            }}
+            onSend={async () => true}
+          />
+        </ComposerLayout.Provider>,
+      );
+    });
+    await flush();
+
+    const row = host.querySelector<HTMLElement>('[data-testid="composer-send"]')!.parentElement!;
+    const markers = [...row.children]
+      .map((el) =>
+        el.getAttribute("data-testid") ??
+        (el.hasAttribute("data-composer-plus") ? "plus" : el.querySelector("[data-testid='composer-footer-marker']") ? "footer" : null),
+      )
+      .filter((v): v is string => Boolean(v));
+    expect(markers).toEqual(["model-pill", "plus", "composer-voice", "footer", "permission-picker", "composer-send"]);
   });
 });

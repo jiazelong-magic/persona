@@ -20,10 +20,10 @@ vi.mock("../../lib/api", async (orig) => {
 import { t } from "../../i18n";
 import { applyFonts, fontPreference } from "../../ui/font-preference";
 import { BUILTIN_PERSONA, type PersonaInfo } from "../../lib/persona";
-import { ACCENT_PRESETS, applyLook, savedPersonaAccent, setAccentChoice, setGlassTranslucency, setPersonaAccent, setSurfaceStyle } from "../../ui/look";
+import { ACCENT_PRESETS, applyLook, REPLY_HIGHLIGHT_KEY, savedPersonaAccent, setAccentChoice, setGlassTranslucency, setPersonaAccent, setReplyHighlight, setSurfaceStyle } from "../../ui/look";
 import { TONES } from "../../ui/tone";
 import { choosePersona, refreshPersonas } from "../assistant/Persona";
-import { AgentIconStyleRows, AssistantTokenSpeedRow, ConversationTopicsBarRow, FontRows, NavRailSideRow, SurfaceStyleRow, ThemeColorPicker, ToneRow, TurnLoadingStyleRows } from "./LookSettings";
+import { AgentIconStyleRows, AssistantTokenSpeedRow, ConversationTopicsBarRow, FontRows, NavRailSideRow, ReplyHighlightRow, SurfaceStyleRow, ThemeColorPicker, ToneRow, TurnLoadingStyleRows } from "./LookSettings";
 import { ASSISTANT_TOKEN_SPEED_KEY, setAssistantTokenSpeedShown } from "../../lib/assistant-token-speed";
 import { setAgentEngineBadgeShown, setAgentIconBackdrop } from "../../lib/agent-avatar-style";
 import { setTurnLoadingIcon, setTurnLoadingSurface } from "../../lib/turn-loading-style";
@@ -65,6 +65,36 @@ it("shows the light and the dark tone in the same place whatever the scheme, and
     act(() => root.unmount());
     host.remove();
     document.documentElement.classList.remove("dark");
+  }
+});
+
+it("previews the actual bubbles and check colors for each scheme and respects a fixed accent", () => {
+  localStorage.clear();
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() => root.render(<ToneRow />));
+    const card = (scheme: string, tone: typeof TONES[number]) =>
+      host.querySelectorAll<HTMLButtonElement>(`[data-tone-scheme="${scheme}"] [role="radio"]`)[TONES.indexOf(tone)];
+    const paper = card("light", "paper"), slate = card("dark", "dimmed");
+    act(() => { paper.click(); slate.click(); });
+    const bubble = (el: HTMLElement) => el.querySelector<HTMLElement>(".ml-auto")!.style.background;
+    const check = (el: HTMLElement) => el.querySelector<HTMLElement>(".absolute")!.style;
+    expect(bubble(paper)).toBe("rgb(220, 234, 255)");
+    expect(bubble(slate)).toBe("rgb(29, 53, 87)");
+    expect(check(paper).background).toBe("rgb(53, 109, 163)");
+    expect(check(paper).color).toBe("rgb(255, 255, 255)");
+    expect(check(slate).color).toBe("rgb(17, 17, 19)");
+    act(() => setAccentChoice("lark"));
+    expect(bubble(paper)).toBe("rgb(209, 227, 255)");
+    expect(bubble(slate)).toBe("rgb(19, 48, 99)");
+    expect(check(paper).background).not.toBe("rgb(53, 109, 163)");
+  } finally {
+    act(() => root.unmount());
+    setAccentChoice("default");
+    localStorage.clear();
+    delete document.documentElement.dataset.darkTheme;
+    delete document.documentElement.dataset.lightTheme;
   }
 });
 
@@ -207,6 +237,50 @@ describe("主题色's options", () => {
     await act(async () => matchAvatar.click());
     expect(document.documentElement.dataset.accent).toBe("persona");
     expect(document.getElementById("persona-accent")?.textContent).toContain("--accent: #2255a0;");
+  });
+
+  it("keeps Reply highlighting out of the theme color picker", async () => {
+    const radios = await draw();
+    expect(radios).toHaveLength(1 + ACCENT_PRESETS.length);
+    expect(radios.some((radio) => radio.getAttribute("aria-label")?.includes(t("ui-look.reply_highlight")))).toBe(false);
+  });
+});
+
+describe("Reply highlighting", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  beforeEach(async () => {
+    localStorage.clear();
+    setAccentChoice("coral");
+    setReplyHighlight("off");
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root.render(<ReplyHighlightRow />));
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    localStorage.clear();
+    applyLook();
+  });
+
+  it("turns Auto on independently of the selected accent, updates the preview, and restores Off", () => {
+    const group = host.querySelector<HTMLElement>('[data-settings-row="reply-highlight"] [role="radiogroup"]')!;
+    const [off, auto] = group.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    const after = host.querySelector('[data-reply-highlight-preview="after"]');
+    expect(off!.getAttribute("aria-checked")).toBe("true");
+    expect(after?.getAttribute("data-selected")).toBe("false");
+    act(() => auto!.click());
+    expect(auto!.getAttribute("aria-checked")).toBe("true");
+    expect(after?.getAttribute("data-selected")).toBe("true");
+    expect(localStorage.getItem(REPLY_HIGHLIGHT_KEY)).toBe("auto");
+    expect(localStorage.getItem("persona.accent")).toBe("coral");
+    expect(document.documentElement.dataset.accent).toBe("coral");
+    expect(document.documentElement.dataset.replyHighlight).toBe("auto");
+    act(() => off!.click());
+    expect(after?.getAttribute("data-selected")).toBe("false");
+    expect(document.documentElement.dataset.replyHighlight).toBeUndefined();
   });
 });
 

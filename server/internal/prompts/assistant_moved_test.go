@@ -156,7 +156,7 @@ func TestRepositoryRetrievalGuidanceContract(t *testing.T) {
 	}{
 		{"ambiguous repository", list.Description, []string{"resolve repository identity", "repository_get"}},
 		{"explicit URL or path", plan.Description, []string{"Explicit repo URL/path wins"}}, // #25525's wording
-		{"optional repository lookup", plan.Description, []string{"Optional lookup", "only for repo work"}},
+		{"optional repository lookup", plan.Description, []string{"Optional lookup only for repo work."}},
 		{"reference not permission", get.Description, []string{"not authorization", "never infer", "machine", "checkout"}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -424,6 +424,9 @@ func TestAssistantClaudeMDEvidenceBeforeConclusion(t *testing.T) {
 			})
 			if !strings.Contains(got, tc.fastPath) {
 				t.Errorf("locale %q, work guide %t: the simple snapshot fast path was lost: %q", tc.locale, guide, tc.fastPath)
+			}
+			if !strings.Contains(got, "find matches or errors first. Read relevant ranges as needed.") {
+				t.Errorf("locale %q, work guide %t: missing guidance on reading excerpts", tc.locale, guide)
 			}
 			for _, want := range tc.mustContain {
 				if !strings.Contains(got, want) {

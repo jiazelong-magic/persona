@@ -3,11 +3,12 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/extmgr/imessageport"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
 )
@@ -18,11 +19,12 @@ import (
 // Mac comes from changed:
 //
 //   - the extension on with a Mac picked: that Mac;
-//   - else manager.json's imessage.machine until it is migrated;
+//   - else manager.json's imessage.machine until the untouched built-in shell is migrated;
 //   - else no connector.
 //
 // hub.json's value moves into the extension once (migrateIMessage), marked so a Mac the user turns off later is not
-// put back. A move that cannot be made is logged and the connector goes on with hub.json's: iMessage is never cut off.
+// put back. An owner-off row stays off even if that marker write fails; a move that cannot be made for an untouched
+// row is logged and the connector goes on with hub.json's, so migration trouble alone does not cut iMessage off.
 // The Mac's node answers over plugin.node.call {id: imessage} when it says it has the built-in program, by the old
 // connector.* names when it does not (Machine.callBuiltinProgram).
 
@@ -40,21 +42,19 @@ func imessageConfigSchema() json.RawMessage {
 		`,"items":{"type":"string","format":"machine","x-os":["darwin"]},"uniqueItems":true,"maxItems":1}}}`)
 }
 
-// imessageManifest is the built-in Messages extension's manifest in English; imessageTranslations carries its name,
-// description and settings-form text in the other languages. It is nil in a build without the iMessage module, which
-// has no such extension.
-func imessageManifest(h *Manager) *extension.Manifest {
-	newRemote := imessageport.Factory(h.modules())
-	if newRemote == nil {
-		return nil
+// Keep the installed settings, translations and node.command=builtin contract.
+// The Manager command and connector contribution come from the standard program.
+// The embedded reader needs neither package installation nor a new hub grant.
+func addIMessageBuiltin(reg *extension.Registry, m *extension.Manifest) error {
+	if !builtinHandoffShape(imessagewire.ID, m) {
+		return errors.New("invalid Messages connector manifest")
 	}
-	connector, _ := json.Marshal([]extension.ConnectorItem{{ID: imessagewire.ID, Name: newRemote(imessagewire.Config{}, "", nil).Name(),
-		Capabilities: []string{"status", "tools", "events", "inbox", "archive", "machines"}}})
-	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: imessageExtensionID,
-		Name:        i18n.T(i18n.En, "hub-imessage_extension.manifest_name"),
-		Version:     h.version,
-		Description: i18n.T(i18n.En, "hub-imessage_extension.manifest_description"),
-		Contributes: map[string]json.RawMessage{"connectors": connector}, Configuration: imessageConfigSchema(), Node: builtinNode("machines")}
+	m.Node = builtinNode("machines")
+	m.Permissions = extension.Permissions{}
+	m.Name = i18n.T(i18n.En, "hub-imessage_extension.manifest_name")
+	m.Description = i18n.T(i18n.En, "hub-imessage_extension.manifest_description")
+	m.Configuration = imessageConfigSchema()
+	return reg.AddBuiltinTranslated(m, "", false, imessageTranslations())
 }
 
 // imessageTranslations are the manifest's name, description and settings-form text in every language but English.
@@ -99,11 +99,22 @@ func (h *Manager) imessageMachine(row *extension.Extension) string {
 	return machine
 }
 
+// imessageExplicitlyDisabled reports whether a saved built-in row records an owner's switch or settings write while
+// off. The untouched shell created at registration has no revision; migrateIMessage may still move the legacy Mac
+// into it. Once a revision exists, the off switch is the owner's decision and the migration marker is only a repeat-
+// protection optimization, never permission to fall back to manager.json.
+func imessageExplicitlyDisabled(row *extension.Extension) bool {
+	return row != nil && !row.Record.Enabled && !row.Record.UpdatedAt.IsZero()
+}
+
 func (h *Manager) imessageSelection(row *extension.Extension) (machine string, legacy bool) {
 	if row != nil && row.Record.Enabled {
 		if machine := imessageRowPickedMac(row); machine != "" {
 			return machine, false
 		}
+	}
+	if imessageExplicitlyDisabled(row) {
+		return "", false
 	}
 	if row != nil && row.Record.Source != extension.SourceBuiltin || !h.cfg.IMessage.Configured() {
 		return "", false
@@ -120,40 +131,109 @@ func (h *Manager) imessageSelection(row *extension.Extension) (machine string, l
 	return h.cfg.IMessage.Machine, true
 }
 
-// migrateIMessage moves manager.json's imessage.machine into the extension, once: the Mac's id in its settings, the
-// extension on. Nothing is moved when the extension already has a Mac. A name that matches no machine, or a write
-// that fails, is logged and tried again at the next start; meanwhile the connector reads hub.json's.
+// imessageMigrationMachineID resolves the legacy manager.json choice to one Darwin machine of this hub. An exact
+// machine id wins over every alias; without one, the normalized id, name, SSH host and reported hostname may name
+// exactly one machine. A missing, ambiguous or non-Darwin match returns "" and the caller keeps reading the old
+// choice instead of guessing another Mac.
+func (h *Manager) imessageMigrationMachineID(typed string) string {
+	type match struct {
+		id     string
+		system string
+	}
+	machines := h.machinesNow()
+	info := func(m *Machine) match {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return match{id: m.config().ID, system: m.info.OS}
+	}
+	var exact []match
+	for _, m := range machines {
+		if m.config().ID == typed {
+			exact = append(exact, info(m))
+		}
+	}
+	if len(exact) != 0 {
+		for _, m := range exact {
+			if m.id != exact[0].id || m.system != "darwin" {
+				return ""
+			}
+		}
+		return exact[0].id
+	}
+	key := machineKey(typed)
+	var found *match
+	for _, m := range machines {
+		cfg := m.config()
+		m.mu.Lock()
+		host, system := m.info.Hostname, m.info.OS
+		m.mu.Unlock()
+		names := []string{cfg.ID, cfg.Name, cfg.SSHHost, host}
+		if !slices.ContainsFunc(names, func(name string) bool { return name != "" && machineKey(name) == key }) {
+			continue
+		}
+		got := match{id: cfg.ID, system: system}
+		if found != nil && found.id != got.id {
+			return "" // several machines answer to this alias: not this one's to guess
+		}
+		copy := got
+		found = &copy
+	}
+	if found == nil || found.system != "darwin" {
+		return ""
+	}
+	return found.id
+}
+
+// migrateIMessage moves manager.json's imessage.machine into the extension once. The configuration and the enabled
+// switch commit in one registry write at the row revision read here, so a crash or a failed write cannot leave a
+// saved Mac that a later start mistakes for the owner's own choice while the extension is still off. The migrated
+// marker is only a repeat-protection optimization: after a lost marker write, the committed enabled row is recognized
+// as already selected and is never switched again. A row the owner already saved or switched off is left alone.
 func (h *Manager) migrateIMessage(ctx context.Context) {
 	im := h.cfg.IMessage
 	if !im.Configured() || h.store == nil || h.extensions == nil || h.extensions.reg == nil {
 		return
 	}
 	var done bool
-	if ok, err := h.store.Setting(ctx, imessageMigratedKey, &done); err == nil && ok && done {
+	ok, err := h.store.Setting(ctx, imessageMigratedKey, &done)
+	if err != nil {
+		h.logf("imessage: reading the migration marker failed; keeping manager.json's choice: %v", err)
+		return
+	}
+	if ok && done {
 		return
 	}
 	reg := h.extensions.reg
 	p := h.imessageRow()
-	if p == nil || p.Record.Source != extension.SourceBuiltin {
+	if p == nil || p.Record.Source != extension.SourceBuiltin || p.Problem != "" {
 		return
 	}
-	_, revision := reg.ConfigSnapshot(p)
 	if imessageRowPickedMac(p) != "" {
-		_ = h.store.PutSetting(ctx, imessageMigratedKey, true) // the user picked one already: theirs stands
+		// The owner picked one (or the atomic migration already committed): that choice stands, and a disabled row
+		// stays disabled. Only the idempotent marker is left to write.
+		if err := h.store.PutSetting(ctx, imessageMigratedKey, true); err != nil {
+			h.logf("imessage: marking the move done: %v", err)
+		}
 		return
 	}
-	id := h.machineIDFor(im.Machine)
+	if imessageExplicitlyDisabled(p) {
+		// A row with a saved revision and no Mac was already touched by its owner (including an explicit off switch).
+		// Never turn it on from the legacy value. Mark this settled so later starts do not reconsider it; selection
+		// keeps it off even if this marker write fails.
+		if err := h.store.PutSetting(ctx, imessageMigratedKey, true); err != nil {
+			h.logf("imessage: marking the owner's switch settled: %v", err)
+		}
+		return
+	}
+	id := h.imessageMigrationMachineID(im.Machine)
 	if id == "" {
-		h.logf("imessage: manager.json's imessage.machine names no machine of this hub; 信息 reads it from manager.json")
+		h.logf("imessage: manager.json's imessage.machine does not identify exactly one Darwin machine of this hub; 信息 reads it from manager.json")
 		return
 	}
 	raw, _ := json.Marshal(map[string]any{"machines": []string{id}})
-	if _, err := reg.SaveConfig(ctx, imessageExtensionID, raw, "hub", false, revision); err != nil {
+	_, revision := reg.ConfigSnapshot(p)
+	if _, err := reg.SaveConfigAndEnable(ctx, imessageExtensionID, raw, "hub", revision); err != nil {
 		h.logf("imessage: moving manager.json's machine into 设置 › 扩展 › 信息: %v; 信息 reads it from manager.json", err)
-		return
-	}
-	if err := reg.SetEnabled(ctx, imessageExtensionID, true, "hub"); err != nil {
-		h.logf("imessage: turning on 设置 › 扩展 › 信息: %v; 信息 reads it from manager.json", err)
 		return
 	}
 	if err := h.store.PutSetting(ctx, imessageMigratedKey, true); err != nil {
@@ -162,76 +242,73 @@ func (h *Manager) migrateIMessage(ctx context.Context) {
 	h.logf("imessage: manager.json's imessage.machine moved to 设置 › 扩展 › 信息 (manager.json's is read-only now)")
 }
 
-// applyIMessage reconciles the one Messages connector of id imessage with the registry row that owns the id
-// (#16271, T16271-5). The module's Remote is built only while the imessage row is the built-in (or the row is absent
-// on a build that includes the module): when an installed row of the same id exists — the approved official package,
-// or any other row of that id — the generic extension path registers that row's proc.Conn as the connector. The
-// provider branch does not remove a module Remote itself: addExtensionConnector keeps the Remote until the package
-// connector is validated and then swaps the two atomically in the registry (Registry.Replace), so exactly one
-// imessage connector is observable at every step and a failed package registration leaves the Remote serving.
-//
-// The reverse hand-off (the package proc.Conn -> the built-in module Remote, on package removal or Registry.Rollback
-// to the built-in) is atomic in the same primitive: removeExtensionConnector keeps the package connector registered
-// for the restorable rollback and calls applyIMessage after releasing the per-id connector lock; the built-in path
-// below builds the Remote and replaces the incumbent through replaceConnector -> Registry.Replace under one registry
-// lock, so concurrent All/Get readers never observe zero or two. When no Mac is wanted the incumbent is removed
-// outright (the steady state is then no Messages connector).
-func (h *Manager) applyIMessage() {
-	_ = h.imessageSettingsMu.lock(context.Background())
-	defer h.imessageSettingsMu.unlock()
-	defer h.applyIMessageHold(context.Background())
-	row := h.imessageRow()
-	want := h.imessageMachine(row)
-	if row != nil && row.Record.Source != extension.SourceBuiltin {
-		if !approvedIMessageProvider(row.Record, h.marketSpec) {
-			want = ""
-		}
-		h.applyIMessageProvider(want, row.Record.UpdatedAt)
-		return
-	}
-	h.replaceIMessageProviderLocked(nil)
-	if cur := h.imessage(); cur != nil && cur.Machine() == want {
-		return
+// retireIMessage runs under the runtime and settings locks. Keep the old slot
+// visible for Registry.Replace, but stop its workers and join outstanding reads
+// before switching the package, the Mac or the archive writer.
+func (h *Manager) retireIMessage(ctx context.Context) error {
+	const id = imessageExtensionID
+	previous := h.imessageProvider.Load()
+	if previous == nil && h.connectors.Get(id) == nil {
+		return nil
 	}
 	h.imessageArchive.revoke()
-	if want == "" {
-		// No Mac to read (the built-in row is off or has no picked Mac and manager.json has no fallback): the
-		// built-in must not hold a Messages connector. Remove any incumbent (for example a Remote for a Mac that was
-		// just cleared); the id's steady state is empty.
-		if h.connectors.Get(imessagewire.ID) != nil {
-			h.connectors.Remove(imessagewire.ID)
-		}
+	h.imessageEpoch.Add(1)
+	h.replaceIMessageProviderLocked(nil)
+	// Stopping the RPC process cancels its node calls. Join already admitted
+	// reads first so cancellation cannot look like a completed drain.
+	h.imessageReads.Lock()
+	h.imessageReads.Unlock()
+	ch := h.connectorChange(id)
+	ch.mu.Lock()
+	h.imessageMarkHostOffLocked()
+	h.connectors.StartOffAndWait(id)
+	ch.mu.Unlock()
+	if previous != nil {
+		h.stopIMessageNode(ctx, previous.machineID)
+	}
+	return h.imessageArchive.disable(ctx)
+}
+
+// Serialize withdrawal with a start already on the wire. A disconnected
+// node cannot read on its own: the reader serves requests only, and the
+// withdrawn lease is no longer renewed.
+func (h *Manager) stopIMessageNode(ctx context.Context, machine string) {
+	ps := h.extensions
+	lock := ps.nodes.lock(machine)
+	lock.Lock()
+	defer lock.Unlock()
+	ps.forgetNodeState(imessageExtensionID, machine)
+	m := h.machineByID(machine)
+	if m == nil || !m.isOnline() || !m.handsOff(imessageExtensionID) {
 		return
 	}
-	remote, err := h.newIMessageRemote(imessagewire.Config{Machine: want})
-	if err != nil {
-		h.logf("imessage connector: %v", err)
-		return
-	}
-	// Atomic proc.Conn -> Remote (or a stale Remote -> a fresh Remote for a changed Mac) hand-off. The hub-tool
-	// shadow check and Registry.Replace's validation run before the incumbent is dropped; the swap itself is one
-	// registry lock, so readers never see the id missing or duplicated, and a rejected replacement leaves the
-	// incumbent serving. Registry.Replace inherits the id's persisted off state; the deferred hold re-applies the
-	// stored generic switch (the built-in enforces Hand to Persona inside its own Remote with the stored AI flag).
-	if err := h.replaceConnector(remote); err != nil {
-		h.logf("imessage connector: %v", err)
-		return
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := m.call(ctx, "plugin.node.stop", map[string]string{"id": imessageExtensionID}, nil); err != nil {
+		h.logf("imessage: stopping node reader: %v", err)
 	}
 }
 
-// imessageRollbackRestoresBuiltin reports whether removing the current imessage package connector is the
-// package -> built-in rollback whose replacement is the module Remote: this build includes the iMessage module, the
-// registry's imessage row is the compiled-in built-in (or absent), and a Mac is configured for the built-in path.
-// removeExtensionConnector uses it to skip the ordinary Registry.Remove for that one transition, leaving the package
-// connector in place until applyIMessage atomically Replace's it with the Remote. Every other imessage removal (an
-// installed row still owns the id during a package restart, a build without the module, or no Mac configured) takes
-// the normal remove path.
-func (h *Manager) imessageRollbackRestoresBuiltin() bool {
-	if imessageport.Factory(h.modules()) == nil {
-		return false
-	}
+// applyIMessage reconciles the selected Mac after startup or a runtime change.
+// A rollback replaces the stopped package atomically, after its process exits.
+func (h *Manager) applyIMessage() {
+	_ = h.imessageSettingsMu.lock(context.Background())
+	defer h.imessageSettingsMu.unlock()
+	h.applyIMessageLocked()
+}
+
+func (h *Manager) applyIMessageLocked() {
+	defer h.applyIMessageHold(context.Background())
 	row := h.imessageRow()
-	return (row == nil || row.Record.Source == extension.SourceBuiltin) && h.imessageMachine(row) != ""
+	if !h.trustedIMessageReader(row) {
+		h.replaceIMessageProviderLocked(nil)
+		return
+	}
+	want := h.imessageMachine(row)
+	if want == "" {
+		h.rememberIMessageMac(imessageRowPickedMac(row))
+	}
+	h.applyIMessageProvider(want, row.Record.UpdatedAt)
 }
 
 // An enabled extension without a Mac is not running yet: its form is the next step, and the connector appears once

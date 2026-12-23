@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,12 +25,11 @@ import (
 const OpIDHeader = "X-Persona-Op-Id"
 
 const (
-	maxOriginDeviceLen = 128
-	roleExtension      = "extension"
-	originUser         = "user"
-	originExtension    = "extension"
-	originLarkAgent    = "lark_agent"
-	purposeLarkAgent   = "lark.agent"
+	roleExtension    = "extension"
+	originUser       = "user"
+	originExtension  = "extension"
+	originLarkAgent  = "lark_agent"
+	purposeLarkAgent = "lark.agent"
 )
 
 var uuidPattern = lazyre.New(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -70,6 +70,13 @@ func RequestOrigin(r *http.Request, purpose string) (origin, ref string) {
 	return originExtension, ext
 }
 
+// OwnerStart reports whether an app conversation start is the owner's own first turn. The owner's Lark /agent or
+// mention has the same fallback policy as the app; guests, guest-tool sessions, extensions and automatic origins do
+// not.
+func OwnerStart(origin string, guest bool, guestTools []string) bool {
+	return !guest && guestTools == nil && (origin == "" || origin == originUser || origin == originLarkAgent)
+}
+
 // RequestOpener returns the extension ID whose token opened a conversation, or "" for non-extension callers.
 func RequestOpener(r *http.Request) string {
 	if r.Header.Get(assistantwire.RoleHeader) != roleExtension {
@@ -78,27 +85,22 @@ func RequestOpener(r *http.Request) string {
 	return r.Header.Get(assistantwire.ExtensionHeader)
 }
 
-// OriginDevice returns the sanitized hub-authenticated paired device ID for non-guest, non-extension starts.
+// OriginDevice returns the sanitized hub-authenticated paired device ID for non-guest starts.
+// The hub strips client-supplied DeviceIDHeader and populates it only for verified paired user devices
+// (directly or via a hub-verified live voice call on that paired device); never for pairing codes or
+// generic extension calls.
 func OriginDevice(r *http.Request, guest bool) string {
-	if guest || r.Header.Get(assistantwire.RoleHeader) == roleExtension {
+	if guest {
 		return ""
 	}
-	return sanitizeDeviceID(r.Header.Get(assistantwire.DeviceIDHeader))
+	dev := sanitizeDeviceID(r.Header.Get(assistantwire.DeviceIDHeader))
+	if dev == "" || strings.HasPrefix(dev, "extension:") || strings.HasPrefix(dev, "pair_") {
+		return ""
+	}
+	return dev
 }
 
-func sanitizeDeviceID(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || len(s) > maxOriginDeviceLen {
-		return ""
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c <= 0x20 || c >= 0x7f {
-			return ""
-		}
-	}
-	return s
-}
+func sanitizeDeviceID(raw string) string { return connector.SanitizeOriginDeviceID(raw) }
 
 // Digest returns a stable SHA-256 hex digest over payload's JSON encoding.
 func Digest(payload any) (string, error) {
@@ -143,11 +145,12 @@ func ReconcileNodeStart(
 	opID proto.StartOpID,
 	space, origin, originRef, openedBy string,
 	callStatus func(ctx context.Context, machine string, params proto.StartStatusParams, out *proto.StartStatus) error,
+	validSessionID func(string) bool,
 	lookup func(ctx context.Context, machine, sid string) (proto.Session, bool),
-	finalize func(ctx context.Context, sess proto.Session),
+	finalize func(ctx context.Context, sess proto.Session) proto.Session,
 	buildResponse func(sess proto.Session) any,
 ) (Outcome, bool) {
-	if machine == "" {
+	if machine == "" || opID == "" {
 		return Outcome{}, false
 	}
 	var st proto.StartStatus
@@ -157,15 +160,18 @@ func ReconcileNodeStart(
 	if st.State == proto.StartStatusPending {
 		return Unknown(0, nil), true
 	}
-	if st.State != proto.StartStatusStarted || st.SessionID == "" {
+	if st.State != proto.StartStatusStarted || st.RetrySafe || !validSessionID(st.SessionID.String()) {
 		return Outcome{}, false
 	}
 	existing, hasExisting := lookup(ctx, machine, st.SessionID.String())
+	if hasExisting && (existing.SessionID != st.SessionID.String() || existing.MachineID != "" && existing.MachineID != machine) {
+		return Outcome{}, false
+	}
 	sess := ReconciledSession(machine, st.SessionID.String(), space, origin, originRef, openedBy, existing, hasExisting)
 	if finalize != nil {
-		finalize(ctx, sess)
+		sess = finalize(ctx, sess)
 	}
-	return EncodeResult(lang, buildResponse(sess), 0, nil, false), true
+	return success(lang, buildResponse(sess)), true
 }
 
 // hubReconnectWait bounds how long a reconcile waits for the manager's own connection to the hub: a reconnecting
@@ -206,20 +212,55 @@ func ReconciledSession(machine, sid, space, origin, originRef, openedBy string, 
 	return sess
 }
 
-// EncodeResult writes either explicitStatus/err, apierr.Call(err), or JSON value into an isolated capture writer and
-// classifies the resulting HTTP response into Done, Retryable, Unknown, or Failed.
-func EncodeResult(lang i18n.Lang, value any, explicitStatus int, err error, uncertain bool) Outcome {
+func success(lang i18n.Lang, value any) Outcome {
+	status, body := CaptureResponse(lang, func(w http.ResponseWriter) { apierr.WriteJSON(w, value) })
+	return Done(status, body)
+}
+
+// EncodeResult projects the decision taken at dispatch onto the existing
+// receipt and response. HTTP wording and retry hints cannot prove delivery.
+func (a *Attempt) EncodeResult(lang i18n.Lang, value any, explicitStatus int, err error) Outcome {
+	if err == nil {
+		return success(lang, value)
+	}
+	if a.bindErr != nil {
+		return receiptUnavailableOutcome(lang, a.bindErr)
+	}
+	result := a.failureDecision(err)
 	status, body := CaptureResponse(lang, func(cw http.ResponseWriter) {
-		switch {
-		case err != nil && explicitStatus > 0:
+		if explicitStatus > 0 {
 			apierr.Write(cw, explicitStatus, err)
-		case err != nil:
+		} else {
 			apierr.Call(cw, err)
-		default:
-			apierr.WriteJSON(cw, value)
 		}
 	})
-	return ClassifyHTTP(status, body, uncertain)
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return Unknown(status, body)
+	}
+	switch result {
+	case query, observe:
+		delivery := `"unknown"`
+		if result == observe {
+			delivery = `"yes"`
+		}
+		fields["delivered"], fields["retryable"] = json.RawMessage(delivery), json.RawMessage("false")
+		body, _ = json.Marshal(fields)
+		return Unknown(status, body)
+	case retry:
+		// Only the existing caller can request another attempt. Honor a
+		// peer's veto even when the cause is transient.
+		if string(fields["retryable"]) != "false" {
+			fields["delivered"], fields["retryable"] = json.RawMessage(`"none"`), json.RawMessage("true")
+			body, _ = json.Marshal(fields)
+			return Retryable(status, body)
+		}
+	}
+	if string(fields["retryable"]) == "true" {
+		fields["retryable"] = json.RawMessage("false")
+		body, _ = json.Marshal(fields)
+	}
+	return Failed(status, body)
 }
 
 // CaptureResponse runs write against an isolated ResponseWriter carrying lang and returns the captured status and body.

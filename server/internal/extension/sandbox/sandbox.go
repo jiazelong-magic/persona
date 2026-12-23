@@ -34,6 +34,12 @@ const RunCommand = "__sandbox-run"
 // ProxyPort is that port inside the sandbox (its network namespace is its own, so it is the same in every one).
 const ProxyPort = 3128
 
+// ExtensionEnv is set to 1 in every extension process started in the extension sandbox (Linux, including strict
+// source runtimes, and macOS). Extensions must test it instead of inferring the sandbox from proxy variables: an
+// unsandboxed process can inherit the hub's proxies too. The process host reserves the name against the hub's
+// environment and extension configuration; only the sandbox wrapper can set it.
+const ExtensionEnv = "PERSONA_EXTENSION_SANDBOXED"
+
 // SelfPath is where personad is inside a Linux sandbox.
 const SelfPath = "/run/persona/personad"
 
@@ -46,7 +52,10 @@ type Plan struct {
 	// the proxy's, ProxySocket).
 	Pkg, Data, Run string
 	// Tools are its command-line programs (manifest.tools), read-only; "" when it has none.
-	Tools       string
+	Tools string
+	// Grants (macOS) are the extra paths the owner let it read and the helpers it may run (ResolveGrant, #31778);
+	// none for every extension the owner granted nothing.
+	Grants      []GrantedPath
 	ProxySocket string
 	// ProxyURL (macOS) is the hub's proxy on loopback with the extension's credential; its port is the only one the
 	// profile lets the program reach (Darwin).
@@ -445,12 +454,13 @@ func linuxSetup(plan Plan) []string {
 	return args
 }
 
-// ProxyEnv points every common HTTP client at proxy, and nothing past it. Node's own fetch and WebSocket ignore these
-// variables unless NODE_USE_ENV_PROXY is set (Node 24.0 / 22.21 and later; older versions ignore it), so a sandboxed
-// Node program would otherwise dial straight out and fail with ENETUNREACH before the proxy ever sees it (#15707).
-// With no proxy (strict sandboxes, which address their broker explicitly) Node is not told to use one.
+// ProxyEnv points every common HTTP client at proxy, and nothing past it. It also sets ExtensionEnv, even when proxy
+// is empty (strict sandboxes address their broker explicitly), so the program has one authoritative sandbox signal.
+// Node's own fetch and WebSocket ignore these variables unless NODE_USE_ENV_PROXY is set (Node 24.0 / 22.21 and
+// later; older versions ignore it), so a sandboxed Node program would otherwise dial straight out and fail with
+// ENETUNREACH before the proxy ever sees it (#15707). With no proxy Node is not told to use one.
 func ProxyEnv(proxy string) []string {
-	env := []string{"HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy,
+	env := []string{ExtensionEnv + "=1", "HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy,
 		"ALL_PROXY=" + proxy, "all_proxy=" + proxy, "NO_PROXY=", "no_proxy="}
 	if proxy != "" {
 		env = append(env, "NODE_USE_ENV_PROXY=1")
@@ -468,7 +478,7 @@ func toolsRule(tools string, real func(string) string) string {
 
 // Darwin is the command line that runs plan under sandbox-exec, and the environment it adds: no network but the hub's
 // proxy on loopback, no writing but its data and run directories, no reading the home directory but its package,
-// data and run directories.
+// data and run directories, and the paths the owner granted it (plan.Grants, read-only).
 func Darwin(plan Plan) (string, []string, []string) {
 	home, _ := os.UserHomeDir()
 	real := func(p string) string {
@@ -489,7 +499,11 @@ func Darwin(plan Plan) (string, []string, []string) {
 	// directory, so without these every such path fails (execvp: Operation not permitted). Each link is allowed on
 	// its own (literal): reading it gives only where it points, and what is behind it is checked by its real path.
 	var links []string
-	for _, p := range []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools} {
+	paths := []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools}
+	for _, g := range plan.Grants {
+		paths = append(paths, g.path)
+	}
+	for _, p := range paths {
 		if p == "" {
 			continue
 		}
@@ -511,7 +525,7 @@ func Darwin(plan Plan) (string, []string, []string) {
 	if plan.Pkg != "" {
 		programRead = `(subpath ` + q(real(plan.Pkg)) + `)`
 	}
-	profile := strings.Join([]string{
+	rules := []string{
 		"(version 1)",
 		"(allow default)",
 		"(deny network-outbound)",
@@ -523,7 +537,10 @@ func Darwin(plan Plan) (string, []string, []string) {
 		`(allow file-read* ` + programRead + ` (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
 		toolsRule(plan.Tools, real),
 		linkRule,
-	}, "\n")
+	}
+	// The owner's grants come last and only allow reading (and running a granted helper): the network and write
+	// denials above stay whole.
+	profile := strings.Join(append(rules, grantRules(plan.Grants)...), "\n")
 	args := append([]string{"-p", profile, plan.Command}, plan.Args...)
 	env := append(ProxyEnv(plan.ProxyURL), "HOME="+plan.Data, "TMPDIR="+tmp)
 	return "/usr/bin/sandbox-exec", args, env

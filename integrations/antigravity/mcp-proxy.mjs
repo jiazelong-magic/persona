@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Persona MCP proxy for Antigravity. See docs/integrations/runtimes.md.
 import { spawn } from "node:child_process";
-import { constants, writeFileSync } from "node:fs";
+import { constants, fstatSync, openSync, watch, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 
 // Keep in sync with toolschema.Portable.
@@ -39,11 +40,31 @@ const COMPACT_DESC_MAX = 160;
 const COMPACT_PROP_DESC_MAX = 80;
 const DEFAULT_TOOL_RESULT_MAX_BYTES = 9600;
 const RESULT_GUARD_SKIP = new Set([FOLD_SEARCH, WORK_SEARCH]);
+// Tools whose max_bytes is the budget of their own text result: Persona fits the result in it and starts a cut one with
+// what it left out and how to page on. A budget above this proxy's result cap would be cut a second time by the guard
+// below, which keeps head + tail with its marker in the middle, so the caller sees a fraction of what it asked for
+// and the notice no longer describes it (#31561). lowerResultBudget lowers such a budget before the call goes out.
+const RESULT_BUDGET_TOOLS = new Set(["conversation_read", "agent_read", "a2a_read", "agents_list", "kb_get"]);
 
 function configuredResultMaxBytes() {
   const raw = Number.parseInt(process.env.PERSONA_MCP_RESULT_MAX_BYTES || "", 10);
   if (Number.isFinite(raw) && raw >= 512) return Math.min(raw, 256 * 1024);
   return DEFAULT_TOOL_RESULT_MAX_BYTES;
+}
+
+// Lowers, in place, a max_bytes on a RESULT_BUDGET_TOOLS call (direct or through persona_call / persona_tool_call)
+// that the guard would cut again, leaving 600 bytes for lines the MCP server may append. Returns the note the result
+// then starts with, or "".
+function lowerResultBudget(params) {
+  const folded = params?.name === FOLD_CALL || params?.name === DISPATCH;
+  const name = folded ? params.arguments?.name : params?.name;
+  const args = folded ? params.arguments?.arguments : params?.arguments;
+  const max = configuredResultMaxBytes();
+  const lowered = Math.max(256, max - 600);
+  if (!RESULT_BUDGET_TOOLS.has(typeof name === "string" ? name.trim() : name) || !isObject(args) || !(args.max_bytes > lowered)) return "";
+  const note = `[max_bytes ${args.max_bytes} lowered to ${lowered}: this runtime keeps at most ${max} bytes of a tool result.]\n`;
+  args.max_bytes = lowered;
+  return note;
 }
 
 function countTextLines(text) {
@@ -162,8 +183,18 @@ const AGENT_CORE = /^(?:task_|report_to_supervisor$|todo_|dispatch_|resource_|fi
 const AGENT_BUDGET = 26e3;
 const ASST_GATE = /_api$/;
 const ASST_CORE = /^(?:ask_user|notify_user|agents_list)$/;
-const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|conversations_list|conversation_read|interaction_answer)$/;
+const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|decisions_query|conversations_list|conversation_read|interaction_answer)$/;
 const ASST_BUDGET = 16e3;
+// A Space conversation's list says so itself (_meta persona/space, from the node that knows the conversation); it
+// must start with these tools, direct or reachable through the discovery pair.
+const SPACE_REQUIRED = ["kb_search", "kb_get", "decisions_query"];
+// Keep in sync with toolfold.MissingSpaceTools.
+function missingSpaceTools(reachable) {
+  const has = (n) => reachable.has(n);
+  const folded = has(FOLD_SEARCH) && has(FOLD_CALL);
+  if (folded && has("leader_progress")) return [];
+  return SPACE_REQUIRED.filter((n) => !has(n) && !(folded && n === "decisions_query"));
+}
 const LEADER_PRIORITY = [
   "supervision_finish", "agent_read", "todo_create", "agent_send",
   "task_plan", "task_review", "leader_progress", "todo_update",
@@ -176,6 +207,29 @@ const [agyMajor, agyMinor, agyPatch] = (process.env.PERSONA_AGY_VERSION || "").s
 const AGY_LAZY_TOOLS = agyMajor * 1e6 + agyMinor * 1e3 + agyPatch >= 1005026;
 
 const receipt = process.argv[2] === "--receipt" ? process.argv[3] : undefined;
+// Pin this launch's inode before discovery. A later resume can unlink and reuse the
+// name without receiving this proxy's late list replies or exit notification.
+let receiptFd, receiptPoll;
+if (receipt) {
+  // A missing receipt means the companion already gave up on this load. Fail before starting the server so agy
+  // cannot cache a proxy that will never confirm discovery (#34063).
+  const path = isAbsolute(receipt) ? receipt : join(process.env.PERSONA_AGY_RECEIPT_DIR, receipt);
+  receiptFd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+  // agy reuses live proxies with identical configurations. Retire this one on
+  // invalidation so the next preload performs discovery again.
+  const retireIfUnlinked = () => {
+    if (!fstatSync(receiptFd).nlink) shutdown();
+  };
+  try {
+    watch(path, retireIfUnlinked).on("error", () => shutdown());
+  } catch (err) {
+    if (!["EMFILE", "ENFILE", "ENOSPC"].includes(err.code)) throw err;
+    if (!fstatSync(receiptFd).nlink) throw err;
+    // Watch capacity is shared across processes. The open inode can still confirm discovery and detect retirement.
+    process.stderr.write(`persona mcp proxy: receipt watch capacity exhausted (${err.code})\n`);
+    receiptPoll = setInterval(retireIfUnlinked, 250).unref();
+  }
+}
 const offset = receipt ? 4 : 2;
 const AGENT_MODE = process.argv[offset] === "--agent";
 const [command, ...args] = process.argv.slice(offset + Number(AGENT_MODE));
@@ -183,10 +237,10 @@ const child = spawn(command, args, { stdio: ["pipe", "pipe", "inherit"], windows
 
 let lastStatus;
 function reportDiscovery(status) {
-  if (!receipt || status === lastStatus) return;
+  if (receiptFd === undefined || status === lastStatus) return;
   // The companion owns the receipt's lifetime.
   try {
-    writeFileSync(receipt, status + "\n", { flag: constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW });
+    writeFileSync(receiptFd, status + "\n");
     lastStatus = status;
   } catch {}
 }
@@ -198,6 +252,7 @@ let killTimer;
 function shutdown(signal = "SIGTERM", code = 0) {
   if (closing) return;
   closing = true;
+  clearInterval(receiptPoll);
   exitCode = code;
   process.stdin.pause();
   child.stdin.end();
@@ -229,6 +284,7 @@ let listing = 0, listed = 0, latestList;
 const pendingDispatch = new Map();
 const pendingSearch = new Map();
 const pendingCallNames = new Map();
+const pendingNotes = new Map();
 
 function parameterHint(schema) {
   const required = Array.isArray(schema?.required) ? schema.required.filter((name) => typeof name === "string") : [];
@@ -494,9 +550,15 @@ createInterface({ input: process.stdin, crlfDelay: 1 / 0 }).on("line", (line) =>
     pendingDispatch.delete(msg.id);
     pendingSearch.delete(msg.id);
     pendingCallNames.delete(msg.id);
+    pendingNotes.delete(msg.id);
   }
   if (msg?.method === "tools/call") {
     const callName = msg.params?.name;
+    const note = lowerResultBudget(msg.params);
+    if (note) {
+      line = JSON.stringify(msg);
+      if (Object.hasOwn(msg, "id")) pendingNotes.set(msg.id, note);
+    }
     if (Object.hasOwn(msg, "id") && typeof callName === "string") {
       let effectiveName = callName;
       if ((callName === FOLD_CALL || callName === DISPATCH) && typeof msg.params?.arguments?.name === "string" && msg.params.arguments.name.trim()) {
@@ -520,17 +582,19 @@ createInterface({ input: process.stdin, crlfDelay: 1 / 0 }).on("line", (line) =>
         const raw = isObject(msg.params?.arguments) ? msg.params.arguments : null;
         const inner = typeof raw?.name === "string" ? raw.name.trim() : "";
         const extra = raw ? unexpectedEnvelopeKeys(raw, callName === DISPATCH) : [];
-        if (inner && hidden.has(inner)) {
+        const tool = hidden.get(inner);
+        if (inner && (tool || AGY_LAZY_TOOLS && names.includes(inner)) &&
+            ![FOLD_CALL, FOLD_SEARCH, DISPATCH, WORK_SEARCH].includes(inner)) {
           if (extra.length) {
             if (Object.hasOwn(msg, "id")) {
               const shown = extra.length > 8 ? JSON.stringify(extra.slice(0, 8)).slice(0, -1) + ", ...]" : JSON.stringify(extra);
-              const hint = parameterHint(hidden.get(inner).inputSchema);
+              const hint = parameterHint(tool?.inputSchema);
               const message = `${callName}: unexpected top-level keys ${shown}; nest tool parameters inside "arguments", expected {"name": ${JSON.stringify(inner)}, "arguments": {...}}.` + (hint ? `\n${hint}` : "");
               send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message } });
             }
             return;
           }
-          if (Object.hasOwn(msg, "id")) pendingDispatch.set(msg.id, hidden.get(inner).inputSchema);
+          if (tool && Object.hasOwn(msg, "id")) pendingDispatch.set(msg.id, tool.inputSchema);
           line = JSON.stringify({ ...msg, params: { ...msg.params, name: inner, arguments: raw.arguments ?? {} } });
         } else if (callName === DISPATCH && !inner && !extra.length && hidden.size && Object.hasOwn(msg, "id")) {
           const query = typeof raw?.query === "string" ? raw.query : "";
@@ -581,6 +645,16 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
       }
     }
   }
+  if (response && pendingNotes.has(msg.id)) {
+    const note = pendingNotes.get(msg.id);
+    pendingNotes.delete(msg.id);
+    const block = !msg.error && !msg.result?.isError && Array.isArray(msg.result?.content) &&
+      msg.result.content.find((item) => item?.type === "text" && typeof item.text === "string");
+    if (block) {
+      block.text = note + block.text;
+      line = JSON.stringify(msg);
+    }
+  }
   if (response && pendingCallNames.has(msg.id)) {
     const toolName = pendingCallNames.get(msg.id);
     pendingCallNames.delete(msg.id);
@@ -615,10 +689,10 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
     } else {
       const all = tools.map((tool) => ({ ...tool, inputSchema: agyInputSchema(tool.inputSchema) }));
       hidden.clear();
+      names = tools.map((t) => t.name);
       let advertised;
       if (msg.result._meta?.["persona/toolBudgetApplied"] === true) {
         upstreamFolded = true;
-        names = [];
         advertised = all;
         for (const tool of all) (tool._meta ??= {})["antigravity/alwaysLoad"] = true;
       } else if (tools.some((t) => t && t.name === FOLD_CALL)) {
@@ -646,7 +720,6 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
         }
       } else {
         upstreamFolded = false;
-        names = tools.map((t) => t.name);
         const kept = new Set();
         const alwaysLoaded = (t) => t._meta?.["anthropic/alwaysLoad"] === true;
         const hasAlways = !AGENT_MODE && tools.some(alwaysLoaded);
@@ -658,7 +731,16 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
       }
       msg.result.tools = advertised;
       line = JSON.stringify(msg);
-      reportDiscovery(process.pid);
+      const space = !AGENT_MODE && msg.result._meta?.["persona/space"] === true;
+      // What the model can call: the advertised tools, and with a dispatcher the ones left out of the list.
+      const reachable = new Set(advertised.map((t) => t.name));
+      if (reachable.has(DISPATCH) || reachable.has(FOLD_CALL)) for (const name of hidden.keys()) reachable.add(name);
+      const missing = space ? missingSpaceTools(reachable) : [];
+      if (missing.length) {
+        process.stderr.write(`persona mcp proxy: event=persona_mcp_unavailable runtime=agy space=true reason=missing_tools missing=${missing.join(",")}\n`);
+      }
+      // The companion refuses prompts on discovery_failed, so the model never runs without them.
+      reportDiscovery(missing.length ? "discovery_failed" : process.pid);
     }
   }
   process.stdout.write(line + "\n");

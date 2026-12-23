@@ -3,7 +3,6 @@
 package assistant
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -146,8 +145,9 @@ func TestBriefingPreflightLetsSignalsAndUnknownsRun(t *testing.T) {
 		{name: "source sync unavailable", input: func(s *Service, _ *fakeHub, _ *selfCheckTestStore) {
 			s.SetExtensions(&sourceSyncFixture{ExtensionTools: &guestExt{}, err: errors.New("source sync unavailable")})
 		}},
-		{name: "unreadable facts", input: func(_ *Service, _ *fakeHub, st *selfCheckTestStore) {
+		{name: "unreadable facts", input: func(s *Service, _ *fakeHub, st *selfCheckTestStore) {
 			st.FailKey(acceptanceKey, errors.New("temporarily unavailable"))
+			s.accept.loaded = false // counting the conversations' work read the book at start: read it again, and fail
 		}},
 		{name: "custom prompt", edit: func(task *schedule.Task) { task.Prompt = "Review the latest notes." }},
 		{name: "ordinary task with facts", edit: func(task *schedule.Task) { task.ID = "my-review" }},
@@ -211,17 +211,12 @@ func TestBriefingPreflightRunNowStillDispatches(t *testing.T) {
 	}
 }
 
-type quietBriefingWriteFailure struct{ *selfCheckTestStore }
-
-func (quietBriefingWriteFailure) PutSettings(context.Context, map[string]any) error {
-	return errors.New("run history write unavailable")
-}
-
 func TestBriefingPreflightRunsIfQuietReceiptCannotBeSaved(t *testing.T) {
 	needsBriefingModule(t)
 	_, _, st, now := briefingPreflightFixture(t, "morning", Options{}, nil)
+	st.putSettingsErr = errors.New("run history write unavailable")
 	f := readyHub()
-	s := newServiceOn(t, f, quietBriefingWriteFailure{st})
+	s := newServiceOn(t, f, st)
 	if got := runDueBriefing(t, s, "morning", now); got.Status != schedule.RunOK || got.Quiet || f.sent() != 1 {
 		t.Fatalf("dispatch after rejected receipt: %+v, sends=%d", got, f.sent())
 	}

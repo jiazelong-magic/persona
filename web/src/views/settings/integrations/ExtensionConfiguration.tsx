@@ -24,7 +24,7 @@ import { TriageRuleField } from "../../../ui/TriageRuleField";
 import { Row, SettingsHint, Switch } from "../SettingsParts";
 import type { ExtensionMutation, Typed } from "./extensionDrafts";
 
-const inputClass = "h-8 w-full rounded-control bg-field px-2.5 text-[12.5px] text-ink outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
+const inputClass = "h-8 w-full rounded-control bg-field px-2.5 text-tree-row text-ink outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 
 export interface FieldProps {
   field: ExtensionField;
@@ -81,9 +81,9 @@ export function FieldRow(props: FieldProps) {
   const id = `extension-field-${key}`;
   const below = (
     <>
-      {f.description && <p className="mt-1 text-[11.5px] leading-snug text-ink-3">{f.description}</p>}
+      {f.description && <p className="mt-1 text-submeta leading-snug text-ink-3">{f.description}</p>}
       {err && (
-        <p role="alert" className="mt-1 text-[11.5px] text-red">
+        <p role="alert" className="mt-1 text-submeta text-red">
           {err}
         </p>
       )}
@@ -94,7 +94,7 @@ export function FieldRow(props: FieldProps) {
 
   return (
     <div className="px-4 py-2.5" data-field={key}>
-      <label htmlFor={id} className="mb-1.5 block text-[12px] font-medium text-ink-2">
+      <label htmlFor={id} className="mb-1.5 block text-label font-medium text-ink-2">
         {title}
       </label>
       <Control {...props} id={id} invalid={!!err} />
@@ -111,7 +111,7 @@ function BooleanField({ field: f, path, draft, onEdit, title, below }: Pick<Fiel
   return (
     <div className="px-4 py-2.5" data-field={path.join(".")}>
       <div className="flex items-center gap-3">
-        <span className="min-w-0 flex-1 text-[13px] text-ink">{title}</span>
+        <span className="min-w-0 flex-1 text-meta text-ink">{title}</span>
         <Switch on={on} onChange={(x) => (asksFirst(f, x) ? setAsking(true) : onEdit(path, x))} label={fieldLabel(f)} />
       </div>
       {below}
@@ -134,7 +134,7 @@ function TurnOnDialog({ name, sentence, onCancel, onConfirm }: { name: string | 
         </>
       }
     >
-      <p className="text-[13px] leading-relaxed text-ink-2">{sentence}</p>
+      <p className="text-meta leading-relaxed text-ink-2">{sentence}</p>
     </Dialog>
   );
 }
@@ -678,14 +678,14 @@ function MachineSwitches({ field: f, path, draft, onSaveNow, computers, nodes, i
   const status = (m: (typeof machines)[number]) =>
     nodes && items.includes(m.id) ? `${m.online ? t("settings-extensions.online") : t("settings-extensions.offline")} · ${nodeProgramStatus(nodes.find((n) => n.machine_id === m.id))}` : machineStatus(m, computers);
   const rows = [...machines.map((m) => ({ id: m.id, name: m.name, status: status(m) })), ...unknown.map((x) => ({ id: x, name: x, status: t("settings-extensions.machine_not_found") }))];
-  if (!rows.length) return <p className="text-[12.5px] text-ink-3">{os.join() === "darwin" ? t("settings-extensions.no_mac") : t("settings-extensions.no_machine")}</p>;
+  if (!rows.length) return <p className="text-tree-row text-ink-3">{os.join() === "darwin" ? t("settings-extensions.no_mac") : t("settings-extensions.no_machine")}</p>;
   return (
     <div id={id} role="group" className="flex flex-col divide-y divide-line rounded-control shadow-hairline">
       {rows.map((r) => (
         <div key={r.id} className="flex items-center gap-3 px-3 py-2">
           <div className="min-w-0 flex-1">
-            <p className="truncate text-[13px] text-ink">{r.name}</p>
-            <p className="truncate text-[11.5px] text-ink-3">{r.status}</p>
+            <p className="truncate text-meta text-ink">{r.name}</p>
+            <p className="truncate text-submeta text-ink-3">{r.status}</p>
           </div>
           <Switch on={items.includes(r.id)} onChange={(on) => flip(r.id, r.name, on)} label={r.name} />
         </div>
@@ -708,9 +708,21 @@ function entryDisplayTitle(list: ExtensionField, entry: JsonObject, index: numbe
 }
 
 function objectEntrySummary(entry: JsonObject): string {
-  const parts = [entry.target, entry.launcher, entry.model, typeof entry.effort === "string" && entry.effort ? effortTitle(entry.effort) : ""]
-    .filter((v): v is string => typeof v === "string" && v.trim() !== "");
+  const parts = [
+    entry.enabled === false ? t("settings-extensions.object_entry_disabled") : "",
+    entry.target,
+    entry.tier,
+    entry.machine,
+    entry.launcher,
+    entry.model,
+    typeof entry.effort === "string" && entry.effort ? effortTitle(entry.effort) : "",
+    entry.isolate_session === true ? t("settings-extensions.object_entry_isolated") : "",
+  ].filter((v): v is string => typeof v === "string" && v.trim() !== "");
   return parts.join(" · ");
+}
+
+function foldedEntryPrefix(entry: JsonObject): string {
+  return typeof entry.prefix === "string" ? entry.prefix.trim().normalize("NFKC").toLowerCase() : "";
 }
 
 /** A plain structured list of objects (no x-secret, no host-minted _id). Supports schema defaults, explicit [] to
@@ -746,12 +758,25 @@ function ObjectListControl(props: FieldProps & { id: string; ring: string }) {
     };
   }, [props.modelCatalogs, f]);
 
+  const hasPrefixField = itemFields.some((field) => field.name === "prefix");
+  const duplicatePrefixes = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!hasPrefixField) return counts;
+    for (const entry of entries) {
+      const folded = foldedEntryPrefix(entry);
+      if (folded) counts.set(folded, (counts.get(folded) ?? 0) + 1);
+    }
+    return counts;
+  }, [entries, hasPrefixField]);
+
   return (
     <div id={id} role="group" aria-label={fieldLabel(f)} data-object-list={f.name} className={cx("flex flex-col gap-2 rounded-control", ring)}>
       {entries.map((entry, index) => {
         const key = entryKey(entry);
         const title = entryDisplayTitle(f, entry, index);
         const summary = objectEntrySummary(entry);
+        const foldedPrefix = hasPrefixField ? foldedEntryPrefix(entry) : "";
+        const duplicatePrefix = foldedPrefix !== "" && (duplicatePrefixes.get(foldedPrefix) ?? 0) > 1;
         const rowDraft: JsonObject = Array.isArray(valueAt(draft, path)) ? draft : { ...draft, [f.name]: entries };
         return (
           <section key={key} data-object-entry={index} className="overflow-hidden rounded-control bg-surface shadow-hairline">
@@ -759,6 +784,7 @@ function ObjectListControl(props: FieldProps & { id: string; ring: string }) {
               <div className="min-w-0 flex-1">
                 <p className="truncate text-meta font-medium text-ink">{title}</p>
                 {summary && <p className="mt-0.5 truncate text-submeta text-ink-3">{summary}</p>}
+                {duplicatePrefix && <p role="alert" className="mt-0.5 text-submeta text-red">{t("settings-extensions.object_entry_duplicate_prefix")}</p>}
               </div>
               <IconButton
                 icon="x"
@@ -878,7 +904,7 @@ function ListControl({ field: f, path, draft, onEdit, id, ring }: Pick<FieldProp
               aria-pressed={on}
               onClick={() => store(on ? items.filter((x) => x !== value) : [...items, value])}
               className={cx(
-                "flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 text-[12px] transition-[background-color,box-shadow,color] duration-150",
+                "flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 text-label transition-[background-color,box-shadow,color] duration-150",
                 on ? "bg-accent-tint font-medium text-accent-ink shadow-[inset_0_0_0_1px_var(--accent)]" : "text-ink-2 shadow-hairline hover:bg-hover",
               )}
             >
@@ -902,7 +928,7 @@ function ListControl({ field: f, path, draft, onEdit, id, ring }: Pick<FieldProp
       {items.length > 0 && (
         <ul className="flex flex-wrap gap-1.5">
           {items.map((item, i) => (
-            <li key={`${i}-${item}`} className="flex h-7 items-center gap-1 rounded-full bg-inset pr-1 pl-2.5 text-[12px] text-ink shadow-hairline">
+            <li key={`${i}-${item}`} className="flex h-7 items-center gap-1 rounded-full bg-inset pr-1 pl-2.5 text-label text-ink shadow-hairline">
               <span className="max-w-[240px] truncate">{item}</span>
               <IconButton icon="x" label={t("settings-extensions.remove_item", { item })} size={20} iconSize={11} onClick={() => store(items.filter((_, j) => j !== i))} />
             </li>
@@ -1006,12 +1032,12 @@ export function SecretDialog({ extension, secret, onClose, mutate }: { extension
           void run("save");
         }}
       >
-        <div className="flex items-center gap-2 text-[12px] text-ink-3">
+        <div className="flex items-center gap-2 text-label text-ink-3">
           <Icon name="lock" size={13} className="shrink-0" />
           {secretState(secret)}
         </div>
         {references && (
-          <div className="flex items-center justify-between gap-2 text-[13px] text-ink-2">
+          <div className="flex items-center justify-between gap-2 text-meta text-ink-2">
             <span>{t("settings-extensions.use_reference")}</span>
             <Switch
               label={t("settings-extensions.use_reference")}
@@ -1051,11 +1077,11 @@ export function SecretDialog({ extension, secret, onClose, mutate }: { extension
           )}
         </div>
         {error && (
-          <p id={errorId} role="alert" className="rounded-[8px] bg-red-tint px-2.5 py-1.5 text-[12px] break-words text-red select-text">
+          <p id={errorId} role="alert" className="rounded-[8px] bg-red-tint px-2.5 py-1.5 text-label break-words text-red select-text">
             {t("settings-extensions.not_saved", { error })}
           </p>
         )}
-        <p className="text-[11.5px] leading-relaxed text-ink-3">{byRef ? t("settings-extensions.reference_hint") : secret.description || t("settings-extensions.secret_hint")}</p>
+        <p className="text-submeta leading-relaxed text-ink-3">{byRef ? t("settings-extensions.reference_hint") : secret.description || t("settings-extensions.secret_hint")}</p>
         <button type="submit" hidden />
       </form>
     </Dialog>

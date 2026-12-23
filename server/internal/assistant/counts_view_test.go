@@ -287,7 +287,7 @@ func TestCountsViewCountsTheToDosAsTheListDoes(t *testing.T) {
 				t.Fatalf("the list's counts say needs_you %d, the case %d", listed.NeedsYou, want)
 			}
 			s := newFleetTestNoStore(t).s
-			s.todosCounted(s.todoViewGen(), p, nil)
+			s.todosCounted(s.todoViewGen(), s.trevision.writes.Load(), p, nil)
 			var r fleetlive.FleetRound
 			_, v := r.LinkAndCounts("en", nil, nil, nil, nil, s.fleet.live.counts.todos.kept())
 			got := v.Counts.TodosNeedsYou
@@ -399,8 +399,8 @@ func TestCountsViewFollowsTheToDoList(t *testing.T) {
 		Tray *assistantwire.ConversationTray
 	}
 	_ = json.Unmarshal(e.must("GET", "/api/v1/assistant/conversations/main/feed", "").Body.Bytes(), &feed)
-	if !strings.Contains(f.eventTypes(), "assistant_tray") || feed.Tray == nil || feed.Tray.Rev != 1 || feed.Tray.Entries.Running == nil {
-		t.Fatalf("trays: events %s, the feed's tray %+v", f.eventTypes(), feed.Tray)
+	if _, running, err := (ownerWordsHost{s, s}).TaskViews(ctx, map[string]bool{failed.ID: true}); !strings.Contains(f.eventTypes(), "assistant_tray") || feed.Tray == nil || feed.Tray.Rev != 1 || feed.Tray.Entries.Running == nil || err != nil || running == nil || running.N != feed.Tray.Entries.Running.N {
+		t.Fatalf("trays: events %s, feed %+v, host running %+v (err=%v)", f.eventTypes(), feed.Tray, running, err)
 	}
 	// The run's first view asked for a recount, but the read since counted the list: it reads nothing, so another
 	// failed start, whose {"type":"todos"} has not gone out yet, is not counted.

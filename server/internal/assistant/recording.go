@@ -3,20 +3,18 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
-	"slices"
-	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/moduleswitch"
-	"github.com/nwverse/persona/server/internal/recordingwire"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // The meeting recording module (internal/modules/recording, docs/architecture/core-and-modules.md "Recording"): the
@@ -25,26 +23,16 @@ import (
 // the build (persona_without_recording, persona_core_only) or switched off (the modules row), and then the core
 // serves no recording route, announces no meeting capability, offers no meeting tool and runs none of its jobs. The
 // methods below keep the names the core called before, with what the core does without the module.
-
-// recordingLayer is the module as the core reaches it.
 type recordingLayer = recordinghost.Layer
 
 // loadRecording makes the module's layer when the build has the module and the modules row does not switch it off
 // (the port asks the switch, moduleswitch, as every provider seam does), before the kernel loads, since the module's
 // routes are registered with the knowledge base's (kbRoutes).
 func (s *Service) loadRecording() {
-	if rec, ok := recordinghost.New(s.moduleSwitch, recordingHost{s}); ok {
+	host := recordingHost{s: s, Port: meetingbook.NewPort(s.meetingSession, s.defaultRoomTools)}
+	if rec, ok := recordinghost.New(s.moduleSwitch, host, s.recOpts); ok {
 		s.rec = rec
 	}
-}
-
-// recordingOptions are Options' knobs of the recording module (Options.RecordingTimings).
-type recordingOptions struct {
-	mu      sync.Mutex // tests change them while the module runs
-	timings map[string]time.Duration
-	lists   map[string][]time.Duration
-	now     func() time.Time
-	after   func(time.Duration, func()) func() bool
 }
 
 // recordingWait waits, at most d, for the module's background work to end (the service stops).
@@ -59,24 +47,14 @@ func (s *Service) recordingWait(d time.Duration) {
 	}
 }
 
-// recordingCapabilities are the capabilities of the manager's hello that the recording module serves: the hub
-// announces the meeting features only while the default manager's hello names them (hub/extensions_link.go).
-var recordingCapabilities = []string{assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation,
-	assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView, assistantwire.CapabilityMeetingHighlights,
-	assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription,
-	assistantwire.CapabilityMeetingSpeakers, assistantwire.CapabilityRecordingDay}
+var recordingCapabilities = spacework.RecordingCapabilities
 
-// withRecording is caps without the recording module's capabilities when svc has no recording layer (none yet: when
-// the build has no recording module), in their order.
 func withRecording(caps []string, svc *Service) []string {
-	on := recordinghost.InBuild(moduleswitch.Set{}) // no service yet: as the build has it
+	on := recordinghost.InBuild(moduleswitch.Set{})
 	if svc != nil {
 		on = svc.recordingOn()
 	}
-	if on {
-		return caps
-	}
-	return slices.DeleteFunc(caps, func(c string) bool { return slices.Contains(recordingCapabilities, c) })
+	return spacework.FilterRecordingCapabilities(caps, on)
 }
 
 // recordingOn says whether the module is loaded.
@@ -84,10 +62,9 @@ func (s *Service) recordingOn() bool { return s.rec != nil }
 
 // Model purposes of meetings (models.go lists them).
 const (
-	purposeMeetingAnswer  = kb.PurposeMeetingAnswer
-	purposeMeetingMinutes = kb.PurposeMeetingMinutes
-	purposeMeetingTitle   = recordingwire.PurposeMeetingTitle
-	purposeMeetingRoom    = kb.PurposeMeetingRoom
+	purposeMeetingAnswer  = recordingwire.PurposeMeetingAnswer
+	purposeMeetingMinutes = recordingwire.PurposeMeetingMinutes
+	purposeMeetingRoom    = recordingwire.PurposeMeetingRoom
 )
 
 // Origins of a meeting's conversations (proto.Session.Origin): the room, and the follow-up made after the meeting.
@@ -96,10 +73,6 @@ const (
 	OriginMeeting         = "meeting"
 	OriginMeetingFollowup = "meeting_followup"
 )
-
-// attendeeNeverOrigins are the origins of assistant conversations whose replies leave the apps: they never attend a
-// meeting (the module asks, AttendeeNeverOrigin), and no outward reader reads them.
-var attendeeNeverOrigins = []string{OriginLarkAgent, OriginChannel, OriginExtension, OriginInbox}
 
 // justMeMsgPrefix starts the client message id of a Just me message (the module's meeting_justme.go sends them).
 const justMeMsgPrefix = "just-me-"
@@ -116,12 +89,6 @@ func meetingSource(p map[string]any) bool {
 	return src != nil && src.Kind == proto.SourceMeeting
 }
 
-func (s *Service) recordingRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
-	if s.rec != nil {
-		s.rec.Routes(engine)
-	}
-}
-
 // recordingAudioSocket is the phone's audio socket; 404 without the module, as an unknown route.
 func (s *Service) recordingAudioSocket(w http.ResponseWriter, r *http.Request) {
 	if s.rec == nil {
@@ -136,19 +103,22 @@ func (s *Service) RecordingCapture() recordinghost.Capture {
 	if s == nil {
 		return nil
 	}
-	return recordinghost.CaptureOf(s.rec)
+	return meetingbook.ProjectCaptureWithBridge(recordinghost.CaptureOf(s.rec), s.meetingSession, s.knowledge, s.runCtx, s.defaultRoomTools, s.transcriptionTarget, s.trans, s.writerLease.EnterAudioStream)
 }
 
-func (s *Service) recordingHook(e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.Hook(e, kb.RecordingCore(e))
+// RecordingBridge is the independent host-Ports provider for the Manager's UDS bridges; RecordingCapture keeps its
+// old nil meaning for callers that ask for the writer.
+func (s *Service) RecordingBridge() any {
+	if s == nil {
+		return nil
 	}
-}
-
-func (s *Service) attendResume(e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.AttendResume(e)
-	}
+	ports := meetingbook.NewRecordingBridgeProvider(s.meetingSession, s.knowledge, s.runCtx, s.defaultRoomTools, s.transcriptionTarget, s.trans, s.writerLease.EnterAudioStream)
+	mark := func(machine, session string) (func(), error) { return s.meetingSession().JustMeMarkE(machine, session) }
+	return ports.WithC5c2Assistant(meetingbook.NewC5c2Assistant(recordingHost{s: s, Port: meetingbook.NewPort(s.meetingSession, s.defaultRoomTools)}, meetingbook.C5c2Deps{
+		Models: s.models, JustMeMarkE: mark,
+		EnsureTodo: lifecycle.RecordingSourceTodoEnsurer(func() lifecycle.SettingsReader { return s.store() }), PublishTodo: s.publishSourceTodo,
+		ReadTurn: s.readTurn,
+	}))
 }
 
 func (s *Service) finalPasses(ctx context.Context) {
@@ -157,69 +127,52 @@ func (s *Service) finalPasses(ctx context.Context) {
 	}
 }
 
-func (s *Service) meetingRoomsSweep(ctx context.Context, e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.RoomsSweep(ctx, e)
-	}
+// meetingSession is the one resident book, built on first use so a literal Service test works; the module reaches it via SessionPort.
+func (s *Service) meetingSession() *meetingsessionapp.Service {
+	return meetingbook.LazyService(&s.backgroundComponents.meetingSession, meetingbook.NewDeps(
+		recordingHost{s: s}, meetingbook.NowFunc(s.recOpts),
+		meetingbook.CanonicalMachine(s.devs), s.sameMachine,
+		meetingbook.SaveError(s.logf)))
 }
 
-func (s *Service) hubSweep(e *kb.Engine) {
-	if s.rec != nil {
-		s.rec.HubSweep(e)
-	}
+func (s *Service) meetingHooks() meetingbook.Hooks {
+	return meetingbook.NewHooks(s.recordingOn, s.meetingSession)
 }
 
+// The wrappers keep the pre-domain answer while the module is absent; the guard and no-module error live in Hooks.
 func (s *Service) justMeNow(machine, session string) bool {
-	return s.rec != nil && s.rec.JustMeNow(machine, session)
+	return s.meetingHooks().JustMeNow(machine, session)
 }
-func (s *Service) justMeSent(machine, session string) {
-	if s.rec != nil {
-		s.rec.JustMeSent(machine, session)
-	}
-}
+func (s *Service) justMeSent(machine, session string) { s.meetingHooks().JustMeSent(machine, session) }
 func (s *Service) justMeStarted(machine, session string, newTurn, woken bool) {
-	if s.rec != nil {
-		s.rec.JustMeStarted(machine, session, newTurn, woken)
-	}
+	s.meetingHooks().JustMeStarted(machine, session, newTurn, woken)
 }
 func (s *Service) justMeEnded(machine, session string, held bool) {
-	if s.rec != nil {
-		s.rec.JustMeEnded(machine, session, held)
-	}
+	s.meetingHooks().JustMeEnded(machine, session, held)
 }
 func (s *Service) meetingTurnNow(machine, session string) bool {
-	return s.rec != nil && s.rec.MeetingTurnNow(machine, session)
+	return s.meetingHooks().TurnNow(machine, session)
 }
 func (s *Service) meetingTurnStarted(machine, session string, newTurn bool) bool {
-	return s.rec != nil && s.rec.MeetingTurnStarted(machine, session, newTurn)
+	return s.meetingHooks().TurnStarted(machine, session, newTurn)
 }
 func (s *Service) meetingTurnEnded(machine, session string) bool {
-	return s.rec != nil && s.rec.MeetingTurnEnded(machine, session)
+	return s.meetingHooks().TurnEnded(machine, session)
 }
 func (s *Service) meetingTurnStopped(machine, session string, row proto.Session, restarted bool) bool {
-	return s.rec != nil && s.rec.MeetingTurnStopped(machine, session, row, restarted)
+	return s.meetingHooks().TurnStopped(machine, session, row, restarted)
 }
 func (s *Service) meetingTurnPrompt(machine, session string, p map[string]any) {
-	if s.rec != nil {
-		s.rec.MeetingTurnPrompt(machine, session, p)
-	}
+	s.meetingHooks().Prompt(machine, session, p)
 }
 func (s *Service) meetingTurnRunning(ctx context.Context, machine, session string) (bool, error) {
-	if s.rec == nil {
-		return false, nil
-	}
-	return s.rec.MeetingTurnRunning(ctx, machine, session)
+	return s.meetingHooks().TurnRunning(ctx, machine, session)
 }
 func (s *Service) meetingTurnAgentRunning(ctx context.Context, machine string) (bool, error) {
-	if s.rec == nil {
-		return false, nil
-	}
-	return s.rec.MeetingTurnAgentRunning(ctx, machine)
+	return s.meetingHooks().TurnAgentRunning(ctx, machine)
 }
 func (s *Service) meetingTurnUserSpoke(machine, session string) {
-	if s.rec != nil {
-		s.rec.MeetingTurnUserSpoke(machine, session)
-	}
+	s.meetingHooks().TurnUserSpoke(machine, session)
 }
 
 func (s *Service) meetingRefuses(ctx context.Context, machine, session, name string, assistant bool) (proto.ToolResult, bool) {
@@ -259,11 +212,7 @@ func (s *Service) meetingRoomToolNames() []string {
 	return s.rec.RoomToolNames()
 }
 
-// meetingTurnSent marks that a meeting's batch went to machine's session (the module's meeting turns); an error
-// without the module.
+// meetingTurnSent marks a meeting batch sent to the session book; without the module it answers the old error.
 func (s *Service) meetingTurnSent(machine, session, recording string, persona bool) (time.Time, error) {
-	if s.rec == nil {
-		return time.Time{}, errors.New("no recording module")
-	}
-	return s.rec.MeetingTurnSent(machine, session, recording, persona)
+	return s.meetingHooks().TurnSent(context.Background(), machine, session, recording, persona)
 }

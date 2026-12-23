@@ -3,7 +3,7 @@
 // server/internal/assistant/task_read_detail.go, task_reads.go, task_writes.go,
 // and server/internal/assistantwire/task_{reads,writes,timeline}.go.
 
-import type { TodoStillRunning } from "../../lib/todo-view-wire";
+import type { TodoRound, TodoStillRunning } from "../../lib/todo-view-wire";
 import type { BriefCriterion, TaskBrief } from "../../lib/brief";
 import type { Supervision } from "../../lib/supervision";
 import type { ExternalBinding, ExternalPolicy, ExternalRef } from "../external-sources/api";
@@ -16,7 +16,9 @@ import type {
   TaskPageCursor,
   TaskSummary,
   TaskTitle,
+  TaskWritten,
   UnknownCoreTaskPhase,
+  TaskPlannedRun,
 } from "../../lib/task-core-wire";
 import type {
   TaskExternalRun,
@@ -61,6 +63,7 @@ export type {
   TaskPageCursor,
   TaskSummary,
   TaskTitle,
+  TaskWritten,
   UnknownCoreTaskPhase,
 };
 
@@ -113,6 +116,8 @@ export const CODE_TASKS_CONTRACTS_UNAVAILABLE = "tasks_contracts_unavailable";
 export const CODE_TASK_REVISION_UNAVAILABLE = "task_revision_unavailable";
 /** The hub would not pass a search on: a manager it would ask does not search (#25604). */
 export const CODE_TASK_SEARCH_UNAVAILABLE = "task_search_unavailable";
+/** The hub refused a conversation-scoped list because a manager it asked cannot filter (#34745). */
+export const CODE_TASK_CONVERSATION_UNAVAILABLE = "task_conversation_filter_unavailable";
 export const CODE_ASSISTANT_OFFLINE = "assistant_offline";
 
 export type TaskLinkRole = "delivery" | "reference" | "context";
@@ -296,6 +301,13 @@ export interface TaskDecisionInput {
   source?: string;
 }
 
+export type { TodoRound };
+
+/**
+ * Legacy estimate/review round shape retained for compatibility with older fixtures.
+ * Note: `GET /api/v1/tasks/{id}` returns conversation history rounds (`TodoRound[]`) in
+ * `TaskDetailsResponse.rounds`, while real supervision reviews live on `task.supervision.reviews`.
+ */
 export interface TaskRound {
   round: number;
   at?: string;
@@ -309,6 +321,13 @@ export interface TaskRound {
   note?: string;
   [key: string]: unknown;
 }
+
+/**
+ * Wire entries of `TaskDetailsResponse.rounds`: live hubs return conversation timeline rounds
+ * (`TodoRound[]`, from `server/internal/assistant/task_read_detail.go`), while legacy tests may
+ * still pass explicit `TaskRound` fixtures.
+ */
+export type TaskDetailRound = TodoRound | TaskRound;
 
 export interface TaskResult {
   id?: string;
@@ -361,7 +380,7 @@ export interface TaskStartFailure {
 }
 
 /** Full detail row returned inside GET /api/v1/tasks/{id} (`taskDetails.task`). */
-export interface TaskDetailRow extends TaskSummary {
+export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_at" | "seen_at"> {
   notes: string;
   created_at: string;
   origin?: string;
@@ -379,6 +398,8 @@ export interface TaskDetailRow extends TaskSummary {
   start_failure?: TaskStartFailure | null;
   /** The other launchers of its computer a Retry may start it with ("Use … instead", #10365). */
   retry_with?: string[];
+  /** Who its plan names while no Agent has worked on it (#38647); absent otherwise, and from an older manager. */
+  planned_run?: TaskPlannedRun;
   quiet: boolean;
   agents: TodoAgent[];
   images?: TodoImage[];
@@ -401,7 +422,8 @@ export interface TaskDetailRow extends TaskSummary {
 export interface TaskDetailsResponse {
   task: TaskDetailRow;
   criteria: BriefCriterion[];
-  rounds: TaskRound[];
+  /** Conversation timeline rounds (`TodoRound[]` on wire); legacy `TaskRound` kept for fixture compatibility. */
+  rounds: TaskDetailRound[];
   results?: TaskResult[];
   recap?: TaskRecap | null;
   decisions: TaskDecisionRow[];
@@ -411,20 +433,11 @@ export interface TaskDetailsResponse {
   handoffs?: TaskContextHandoff[];
 }
 
-/** Committed task row returned by Core write endpoints (`assistantwire.TaskWritten`). */
-export interface TaskWritten {
-  id: TaskID;
-  manager: TaskManagerID;
-  title: TaskTitle;
-  notes: string;
-  created_at: string;
-  updated_at: string;
-  done_at?: string;
-  reopened_at?: string;
-  seen_at?: string;
-  quiet: boolean;
-  external_run?: TaskExternalRun | null;
-}
+/**
+ * Committed task row returned by Core write endpoints (`assistantwire.TaskWritten`). It is the schema-generated
+ * contract from `schema/wire/task-core.schema.json` (re-exported in the type block above), so the closed priority set
+ * and the v2 scalars cannot drift from the server's wire shape (#34745, W2-S5b review P3).
+ */
 
 export interface TaskWriteReply {
   task: TaskWritten;
@@ -459,6 +472,8 @@ export interface TaskEditInput {
 export interface TaskAcceptInput {
   asked_at: string;
   option?: string;
+  execution_mode?: string;
+  execution_revision?: string;
   response?: AskResponse;
   answers?: Record<string, string>;
 }
@@ -473,6 +488,8 @@ export interface TaskAcceptReply {
 
 export interface TaskAskAnswerInput {
   option?: string;
+  execution_mode?: string;
+  execution_revision?: string;
   response?: AskResponse;
   text?: string;
   outcome?: "later" | "decline" | "undo";

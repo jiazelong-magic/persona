@@ -18,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var errRuntimeDeliveryAssociation = errors.New("delivery_pr association failed")
+var errRuntimeDeliveryAssociation = taskapp.ErrDeliveryAssociation
 
 const unobservedExternalWait = 2 * time.Hour
 
@@ -205,7 +205,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if accepted := taskReplyAcceptedPR(pr, links); accepted.canonical != "" {
 		return accepted.canonical, nil
 	}
-	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout", errRuntimeDeliveryAssociation)
+	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout: %w", errRuntimeDeliveryAssociation, taskapp.ErrDeliveryUnbound)
 }
 
 func (st *todoStage) advanceRuntimeStage() {
@@ -385,12 +385,12 @@ func (s *Service) keepTodoStageWithClaimLocked(ctx context.Context, id string, s
 	next := maps.Clone(s.reports.stages)
 	next[id] = st
 	if store := s.store(); store != nil {
-		var err error
-		if claim == nil {
-			err = store.PutSetting(ctx, reportStagesKey, next)
-		} else {
-			err = putPRStatusClaim(ctx, store, *claim, next)
-		}
+		err := s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { // the gate of task supervision's writes (putStages)
+			if claim == nil {
+				return store.PutSetting(ctx, reportStagesKey, next)
+			}
+			return putPRStatusClaim(ctx, store, *claim, next)
+		})
 		if err != nil {
 			return fmt.Errorf("save task stage: %w", err)
 		}
@@ -405,7 +405,7 @@ func (s *Service) publishRuntimeStage(id string, st todoStage) {
 	if t := s.todos.todos[id]; t != nil {
 		s.todos.indexTodoLocked(t, false)
 		st.applyRuntime(t)
-		t.Stage, t.StageKind, t.Delivery = st.Stage, st.Kind, st.Delivery
+		t.Stage, t.StageKind, t.Delivery, t.Check = st.Stage, st.Kind, st.Delivery, st.Check
 		t.PRURL, t.PRs, t.PRStatus, t.OtherPRs = st.PR, st.PRs, st.PRStatus, st.otherPRFacts()
 		s.todos.indexTodoLocked(t, true)
 	}

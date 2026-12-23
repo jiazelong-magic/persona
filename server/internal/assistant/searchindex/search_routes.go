@@ -9,8 +9,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
-	"github.com/nwverse/persona/server/internal/chatsearch"
+	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -64,8 +65,12 @@ type searchAnswer struct {
 }
 
 // Routes serves GET /api/v1/assistant/search on the Host's routes.
-func (c *Component) Routes() {
-	c.host.Handle("GET /api/v1/assistant/search", func(w http.ResponseWriter, r *http.Request) {
+func (c *Component) Routes() { c.RoutesOn(c.host) }
+
+// RoutesOn registers the search route through r. Production supplies the kernel-backed route port; component tests
+// supply their fake Host.
+func (c *Component) RoutesOn(routes platform.Routes) {
+	routes.Handle("GET /api/v1/assistant/search", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-search.forbidden"))
 			return
@@ -82,7 +87,7 @@ func (s *Component) searchChats(ctx context.Context, q string, limit int) search
 	ans.Indexed.Total = len(list)
 	ans.Indexed.Done = s.searchProgress(list)
 	ans.Partial = ans.Indexed.Done < ans.Indexed.Total
-	words := chatsearch.Words(q)
+	words := searchtext.Words(q)
 	if len(words) == 0 {
 		return ans
 	}

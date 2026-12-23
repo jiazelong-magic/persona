@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { navigate } from "../../lib/router";
+import { useStagedNewAgentLab } from "../../lib/staged-new-agent-lab";
 import { useHomeShells } from "../../lib/shell-entry";
 import { useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
@@ -16,28 +17,34 @@ import {
 } from "./agents-directory-placements";
 const NewTerminal = lazyDialog(() => import("../terminal/NewTerminalDialog").then(m => m.NewTerminalDialog));
 
-/** Agent and shell creation share the section's +; the terminal inventory is an explicit destination. `className`: the
+/** The staged composer owns + directly. The classic launcher keeps its projected menu. `className`: the
  *  section's + (SectionAdd's), not the header's. */
 export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, placementId }: { onNewAgent: () => void; onNavigate?: () => void; header?: boolean; className?: string; placementId?: string }) {
-  const menu = useMenu();
+  const staged = useStagedNewAgentLab();
+  const classicMenu = useMenu();
+  const menu = staged ? { open: onNewAgent, anchor: null, close: classicMenu.close } : classicMenu;
   const [terminal, setTerminal] = useState(false);
   const panes = useStore(s => s.features.includes("terminal_panes"));
   const home = useHomeShells();
   const publicPlacements = usePublicUIPlacements();
   const formFactor = useMedia(PHONE) ? "compact" : "regular";
-  const projected = useMemo(() => projectAgentsDirectory(publicPlacements, formFactor), [publicPlacements, formFactor]);
+  const projected = useMemo(() => {
+    const directory = projectAgentsDirectory(publicPlacements, formFactor);
+    if (!staged) return directory;
+    return { ...directory, addMenuOrder: directory.addMenuOrder.filter((id) => id === AGENTS_DIR_NEW_AGENT) };
+  }, [publicPlacements, formFactor, staged]);
 
   const items = useMemo<MenuItem[]>(() => {
     const out: MenuItem[] = [];
     for (const id of projected.addMenuOrder) {
       if (id === AGENTS_DIR_NEW_AGENT) {
         out.push(
-          // ui-placement-ok: projected core/agents.directory-new-agent menu row
+          // projected core/agents.directory-new-agent menu row
           { key: "agent", label: t("sidebar.new_agent"), icon: "plus", onSelect: onNewAgent },
         );
       } else if (id === AGENTS_DIR_NEW_TERMINAL && panes) {
         out.push(
-          // ui-placement-ok: projected core/agents.directory-new-terminal menu row
+          // projected core/agents.directory-new-terminal menu row
           { key: "terminal", label: t("terminal-terminalpage.new_terminal"), icon: "terminal", onSelect: () => setTerminal(true) },
         );
       } else if (id === AGENTS_DIR_SHELL && panes) {
@@ -45,11 +52,11 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, p
           // the Terminal page where the hub opens My terminals (lib/shell-entry.ts), else the tabs browser
           home
             ? (
-                // ui-placement-ok: projected core/agents.directory-shell menu row
+                // projected core/agents.directory-shell menu row
                 { key: "shell", label: t("sidebar.nav_shell"), icon: "terminal", onSelect: () => { navigate({ name: "shell" }); onNavigate?.(); } }
               )
             : (
-                // ui-placement-ok: projected core/agents.directory-shell fallback row
+                // projected core/agents.directory-shell fallback row
                 { key: "terminals", label: t("session-history.open_terminals"), icon: "list", onSelect: () => { navigate({ name: "terminal", view: "terminals" }); onNavigate?.(); } }
               ),
         );
@@ -61,12 +68,12 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, p
   return <>
     {items.length > 0 && (header
       ? (
-          /* ui-placement-ok: trigger for projected core/agents.directory-actions add menu */
+          /* trigger for projected core/agents.directory-actions add menu */
           <IconButton icon="plus" label={t("sidebar.new_agent")} onClick={menu.open} />
         )
       : <SectionAdd label={t("sidebar.new_agent")} onClick={menu.open} className={className} placementId={placementId} />)}
     {menu.anchor && items.length > 0 && (
-      /* ui-placement-ok: menu for projected core/agents.directory-actions add entries */
+      /* menu for projected core/agents.directory-actions add entries */
       <Menu anchor={menu.anchor} align="right" onClose={menu.close} items={items} />
     )}
     <NewTerminal open={terminal} onClose={() => setTerminal(false)} onOpened={onNavigate} />

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -49,7 +50,7 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 	if err != nil {
 		return rep, err
 	}
-	if fromID == toID {
+	if SamePhysicalDatabase(fromID, toID) {
 		return rep, ErrSameDatabase
 	}
 	order, err := to.copyOrder(ctx)
@@ -135,6 +136,15 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 				return fmt.Errorf("%w (%s)", ErrNotEmpty, t)
 			}
 		}
+		// The rows come with what the source's triggers made of them: run again here, one would write rows of a table
+		// copied later (node_session_creation) or change those copied.
+		if err := userTriggers(ctx, tx, tables, "DISABLE"); err != nil {
+			return err
+		}
+		restoreConstraints, err := dropUnvalidated(ctx, tx, tables)
+		if err != nil {
+			return err
+		}
 		for _, t := range tables {
 			if !have[t] {
 				continue // newer than what from had (none, since both are migrated: kept for a table only to has)
@@ -166,10 +176,56 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 				return fmt.Errorf("%s: sequences: %w", t, err)
 			}
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('in', $1)`, fromID)
+		if err := restoreConstraints(); err != nil {
+			return err
+		}
+		if err := userTriggers(ctx, tx, tables, "ENABLE"); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('in', $1)`, fromID)
 		return err
 	})
 	return rep, err
+}
+
+// dropUnvalidated drops the tables' NOT VALID constraints in tx until restore adds them again as they were: rows older
+// than such a constraint may break it, and a copy of them is a new row to it (pg_dump adds them after the data too).
+func dropUnvalidated(ctx context.Context, tx pgx.Tx, tables []string) (restore func() error, err error) {
+	rows, err := tx.Query(ctx, `SELECT format('ALTER TABLE %s DROP CONSTRAINT %I', conrelid::regclass, conname),
+		format('ALTER TABLE %s ADD CONSTRAINT %I %s', conrelid::regclass, conname, pg_get_constraintdef(k.oid))
+		FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = ANY ($1) AND NOT k.convalidated AND k.contype IN ('c', 'f')
+		ORDER BY k.oid`, tables)
+	if err != nil {
+		return nil, err
+	}
+	var drops, adds []string
+	var drop, add string
+	if _, err := pgx.ForEachRow(rows, []any{&drop, &add}, func() error {
+		drops, adds = append(drops, drop), append(adds, add)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	run := func(statements []string) error {
+		for _, q := range statements {
+			if _, err := tx.Exec(ctx, q); err != nil {
+				return fmt.Errorf("%s: %w", q, err)
+			}
+		}
+		return nil
+	}
+	return func() error { return run(adds) }, run(drops)
+}
+
+// userTriggers turns the tables' own triggers off or on (action DISABLE or ENABLE) in tx; foreign keys stay checked.
+func userTriggers(ctx context.Context, tx pgx.Tx, tables []string, action string) error {
+	for _, t := range tables {
+		if _, err := tx.Exec(ctx, `ALTER TABLE `+pgx.Identifier{t}.Sanitize()+` `+action+` TRIGGER USER`); err != nil {
+			return fmt.Errorf("%s: triggers: %w", t, err)
+		}
+	}
+	return nil
 }
 
 // The copy knows the additive table set. A controlled cutover can change which tables hold manager data.
@@ -197,14 +253,49 @@ func dumpFormats(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// Identity names d's database for comparing: its server's system identifier and the database's name (no credentials).
+// Identity binds a database to the schema the migration runner will actually use.
+// Public keeps the historical system/database form. Non-public targets append
+// /schema. Escaping the name components keeps embedded slashes unambiguous.
 func (d *DB) Identity(ctx context.Context) (string, error) {
-	var sys int64
-	var name string
-	if err := d.pool.QueryRow(ctx, `SELECT system_identifier, current_database() FROM pg_control_system()`).Scan(&sys, &name); err != nil {
+	var id string
+	err := ReadSnapshot(ctx, d, func(tx pgx.Tx) error {
+		var err error
+		id, err = SnapshotIdentity(ctx, tx)
+		return err
+	})
+	return id, err
+}
+
+// SamePhysicalDatabase compares Identity results for operations that require
+// separate databases even when their migration targets are different schemas.
+func SamePhysicalDatabase(a, b string) bool {
+	systemA, targetA, _ := strings.Cut(a, "/")
+	systemB, targetB, _ := strings.Cut(b, "/")
+	nameA, _, _ := strings.Cut(targetA, "/")
+	nameB, _, _ := strings.Cut(targetB, "/")
+	return systemA == systemB && nameA == nameB
+}
+
+// SnapshotIdentity uses the ledger resolution of the exporting connection.
+func SnapshotIdentity(ctx context.Context, tx pgx.Tx) (string, error) {
+	layout, err := readMigrationLayout(ctx, tx)
+	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d/%s", sys, name), nil
+	return layout.identity(ctx, tx)
+}
+
+func (l migrationLayout) identity(ctx context.Context, tx pgx.Tx) (string, error) {
+	var sys int64
+	var name string
+	if err := tx.QueryRow(ctx, `SELECT system_identifier, pg_catalog.current_database() FROM pg_catalog.pg_control_system()`).Scan(&sys, &name); err != nil {
+		return "", err
+	}
+	id := fmt.Sprintf("%d/%s", sys, url.PathEscape(name))
+	if l.schema != "public" {
+		id += "/" + url.PathEscape(l.schema)
+	}
+	return id, nil
 }
 
 // MovedIn: d is the default manager's own database and the copy that filled it went through (CopyTables), at.

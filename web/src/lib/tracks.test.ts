@@ -3,16 +3,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const calls = vi.hoisted(() => [] as { path: string; init?: { method?: string; json?: unknown } }[]);
+const removal = vi.hoisted(() => ({ status: 0 }));
 vi.mock("./api", async (orig) => ({
   ...(await orig<typeof import("./api")>()),
   api: (path: string, init?: { method?: string; json?: unknown }) => {
     calls.push({ path, init });
+    if (init?.method === "DELETE" && removal.status) return Promise.reject(new ApiError(removal.status, "Removal failed", {}));
     if (path === "/assistant/extension-trust") return Promise.resolve({ items: [{ extension: "notes", trust: "owner", categories: [] }] });
     return Promise.resolve({});
   },
 }));
 
 import { api, ApiError } from "./api";
+import { optInModules } from "../test/opt-in-modules";
 import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { readScopedExtensionTrust, setScopedExtensionTrust } from "./scoped-extension-trust";
 import { MODULES } from "../modules";
@@ -21,6 +24,8 @@ import { href, parse } from "./router";
 import {
   changeConversationCategories,
   changeTrack,
+  setSpaceSupervisor,
+  refreshSpaceTrack,
   createTrack,
   formSlug,
   hasTrackDispatch,
@@ -58,6 +63,8 @@ const track = (slug: string, over: Partial<Track> = {}): Track => ({
 
 beforeEach(() => {
   calls.length = 0;
+  removal.status = 0;
+  optInModules("health");
 });
 
 describe("the sidebar's spaces", () => {
@@ -167,6 +174,31 @@ describe("the client", () => {
       ["POST", "/assistant/conversations?space=family", { prompt: "hi", space: "family" }],
       ["PUT", "/assistant/conversations/c1/categories", { remove: ["finance"] }],
     ]);
+  });
+
+  it("assigns, replaces and removes a space supervisor through the explicit API", async () => {
+    await setSpaceSupervisor("travel space", "side-1");
+    await setSpaceSupervisor("travel space", "side-2");
+    await setSpaceSupervisor("travel space", "");
+    expect(calls.map(({ path, init }) => [path, init?.method, init?.json])).toEqual([
+      ["/assistant/spaces/travel%20space/supervisor", "PUT", { conversation_id: "side-1" }],
+      ["/assistant/spaces/travel%20space/supervisor", "PUT", { conversation_id: "side-2" }],
+      ["/assistant/spaces/travel%20space/supervisor", "DELETE", undefined],
+    ]);
+  });
+
+  it("falls back only when an older hub rejects DELETE as unsupported", async () => {
+    removal.status = 405;
+    await setSpaceSupervisor("travel-space", "");
+    expect(calls.map(({ init }) => [init?.method, init?.json])).toEqual([["DELETE", undefined], ["PUT", { conversation_id: "" }]]);
+    calls.length = 0;
+    removal.status = 503;
+    await expect(setSpaceSupervisor("travel-space", "")).rejects.toBeInstanceOf(ApiError);
+    expect(calls.map(({ init }) => init?.method)).toEqual(["DELETE"]);
+  });
+
+  it("does not swallow refresh failures after an acknowledged assignment", async () => {
+    await expect(refreshSpaceTrack("travel-space")).rejects.toBeInstanceOf(TracksUnsupported);
   });
 
   it("reads an extension's trust, a third party's with no grant without a row", async () => {

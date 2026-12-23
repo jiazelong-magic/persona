@@ -6,18 +6,18 @@ import { TaskGoal, GoalReturn } from "./TaskGoal";
 // chat no longer draws (their tests still do). The chat reaches views/assistant/Tasks.tsx from the first screen, so
 // these live here and load with the trays, the side panel and the board instead (startup-preload's budget). Only lazy
 // modules and tests import this file: Tasks.tsx must not, or all of it comes back to the first screen.
-import { memo, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { sanitizeOneLine, type QueuedRunningTask, type RowSteps } from "../../lib/assistant-overview";
 import { taskMeter, taskSubtaskMeter, type TaskCardMetadata, type TaskMeter } from "../../lib/task-cards";
-import { agentRowKey, agentRowLabel, agentRowMark, agentRowTone, todoChipLabel, todoChipState } from "../../lib/task-row-status";
+import { agentRowKey, agentRowLabel, agentRowMark, agentRowStopped, agentRowTone, todoChipLabel, todoChipState } from "../../lib/task-row-status";
 import type { NeedsYouItem, RunningTask } from "../../lib/assistant-entries";
-import { field, startFailure, startInFlight, useFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, hasDeferredPlanTasks, startFailure, startInFlight, useFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { removeTask, retryKey, retryTask } from "../../lib/feed-actions";
 import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
-import { acceptedAtRest, awaitsReview, dockAgents, type DockAgent, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, type SessionLookup, stoppedReason, todoSupervisorLabel, TODO_STATUS_INFO, updateTodo, waitingLine, type Todo, type TodoStatus, updateTodoReply } from "../../lib/todos";
+import { acceptedAtRest, awaitsReview, dockAgents, type DockAgent, heldDelivery, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, type SessionLookup, stoppedReason, todoSupervisorLabel, TODO_STATUS_INFO, updateTodo, waitingLine, type Todo, type TodoStatus, updateTodoReply } from "../../lib/todos";
 import { sayStillRunning } from "../../lib/still-running";
-import { errorText } from "../../lib/api";
+import { ApiError, errorText } from "../../lib/api";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import { openAgent, openTask, taskChatAgents } from "../../lib/handoff";
 import { navigate } from "../../lib/router";
@@ -29,7 +29,8 @@ import type { Interaction, Session } from "../../lib/types";
 import { Button, cx, Menu, Pill, toast, useNow } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
 import { Icon } from "../../ui/icons";
-import { acceptanceStands, checkCount, latestReview, parkedLine, progressLine, reviewState } from "../../lib/supervision";
+import { acceptanceStands, latestReview, reviewState } from "../../lib/supervision";
+import { checkCount, parkedLine, progressLine } from "../../lib/supervision-more";
 import { isLegacyCodexRouteNotice } from "../../lib/compatibility";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { AnsweredSummary, InteractionCard } from "../chat/Interactions";
@@ -39,7 +40,8 @@ import { lazyPage } from "../../lib/lazy-page";
 import { byTime } from "../../lib/times";
 import { useStoreRows } from "../../lib/store-rows";
 import { SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
-import { stateName, waitSummary, type WaitReason } from "../../lib/state-labels";
+import { stateName, type WaitReason } from "../../lib/state-labels";
+import { waitSummary } from "../../lib/state-label-more";
 import { statusWord, todoLook, waitOf } from "../../lib/todo-wait-reason";
 import { TaskResultStatus } from "./TaskResultStatus";
 import { DOCK_CAPSULE, MessageCard, NeedsYouPart, PlanCard, progressOf, statusOf, TaskMark, taskAsk, taskInteraction, useTaskNow, useTodo, type TaskNow } from "./Tasks";
@@ -55,6 +57,7 @@ const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) =>
 const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
 const TaskSourceLabel = lazyPage(() => import("./TaskSourceLabel").then((m) => m.TaskSourceLabel));
 const TaskWaitInfo = lazyPage(() => import("./TaskWaitInfo").then((m) => m.TaskWaitInfo));
+const RolePipelineMiniRail = lazy(() => import("./RolePipelineMiniRail"));
 export const ParkedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.ParkedTaskRows));
 // the Finished tray's rows, seeing one and its empty line come with its first opening, in the Parked rows' chunk (#10922)
 export const FinishedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.FinishedTaskRows));
@@ -75,7 +78,15 @@ export function removeTaskNow(todo: Todo) {
 /** "Retry" on a task that did not start, or "Continue" on one the model service cut off (lib/feed retryTask), saying why when the
  *  hub refused (the machine offline…). */
 export function retryTaskNow(todo: Todo, verb: "retry" | "continue" = "retry") {
-  retryTask(todo).catch((e) => toast(verb === "continue" ? t("assistant-tasks.continue_failed", { error: String(e instanceof Error ? e.message : e) }) : t("assistant-tasks.retry_failed", { error: String(e instanceof Error ? e.message : e) }), "error"));
+  retryTask(todo).catch((error) => showRetryFailure(error, verb));
+}
+
+export function showRetryFailure(error: unknown, verb: "retry" | "continue" = "retry") {
+  if (error instanceof ApiError && error.code === "execution_permission_changed") {
+    toast(t("assistant-tasks.retry_permission_changed"), "info");
+    return;
+  }
+  toast(t(verb === "continue" ? "assistant-tasks.continue_failed" : "assistant-tasks.retry_failed", { error: String(error instanceof Error ? error.message : error) }), "error");
 }
 
 /** A task's "Retry" is on its way to the hub. */
@@ -162,6 +173,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   const todo = useTodo(card.todo_id);
   const task = useTaskNow(todo);
   const rpgIcons = useRpgRoleIcons();
+  const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const plans = useFeed((s) => s.plans);
   const feed = useFeed((s) => s.feeds[conversation] ?? EMPTY_FEED);
   const planned = card.plan_id !== undefined && card.index !== undefined ? plans[card.plan_id]?.tasks[card.index] : undefined;
@@ -195,7 +207,8 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   const receipt = feed.find((it) => it.id === card.receipt_id);
   const pr = todo?.pr_url ?? (receipt && field(receipt, "pr"));
   const prNumber = pr ? /\/(\d+)\/?$/.exec(pr)?.[1] : undefined;
-  const toStart = !todo && !!card.plan_id && plans[card.plan_id]?.state === "open";
+  const cardPlan = card.plan_id ? plans[card.plan_id] : undefined;
+  const toStart = !todo && !!cardPlan && (cardPlan.state === "open" || hasDeferredPlanTasks(cardPlan));
   // Starting only while an Agent is being started for it; an accepted concern still waits for its report, not a start.
   const starting = !todo || (!(todo.kind === "concern" && acceptanceStands(todo)) && startInFlight(todo, plans));
   const liveWork = !finished && state !== "cancelled" ? activity : undefined;
@@ -286,6 +299,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   const opens = !!todo && !!steps && (steps.steps.length > 0 || (!usageLimitMark && ((steps.planItems?.length ?? 0) > 0 || !!original)));
   const row = (
     <TaskRowFrame
+      className="rounded-control"
       data-task-slot={card.id}
       data-counts-open={countsOpen ? "true" : "false"}
       aria-expanded={opens ? open : undefined}
@@ -302,7 +316,9 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       }}
       markAttrs={{ "data-task-mark": isNew ? "just_finished" : rowIsFinished ? "done" : reviewing ? "follow_up" : agentKey }}
       mark={rpgIcons && (task?.lead || todo?.agents?.length) ? <rpgIcons.RpgRoleIcon role={rpgIcons.taskRpgRole(task?.lead, todo?.agents, !!steps?.steps.length)} size={20} />
-        : isNew ? <StatusMark state="idle" finished size="sm" /> : rowIsFinished ? <TaskMark status="done" size={8} /> : reviewing ? <TaskMark status="follow_up" size={8} /> : <StatusMark state={agentRowMark(agentKey)} size="sm" />}
+        : isNew ? <StatusMark state="idle" finished size="sm" /> : rowIsFinished ? <TaskMark status="done" size={8} /> : reviewing ? <TaskMark status="follow_up" size={8} />
+        : agentRowStopped(agentKey) ? <Icon name="x" size={13} stroke={2.4} className="text-red" />
+        : <StatusMark state={agentRowMark(agentKey)} size="sm" />}
       textClass="@container/task-row"
       title={title}
       titleTooltip={title}
@@ -333,14 +349,26 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       {!reporting && (todo.wait != null || todo.supervision?.state === "parked") && <Suspense fallback={null}><TaskWaitInfo todo={todo} /></Suspense>}
     </div>
   ) : null;
-  if (!waitInfo && !opens) return row;
+  // The rail carries its own swap control, so it sits beside the row button rather than inside it.
+  const pipelineRail = rolesOn && todo?.role_pipeline && (
+    <div className="px-3 pb-2.5 pl-10">
+      <Suspense fallback={null}><RolePipelineMiniRail todo={todo} className="mt-0" /></Suspense>
+    </div>
+  );
+  if (!waitInfo && !opens) return pipelineRail ? (
+    <div ref={opened} className="scroll-m-2">
+      {row}
+      {pipelineRail}
+    </div>
+  ) : row;
   return (
     <div ref={opened} className="scroll-m-2">
       {row}
+      {pipelineRail}
       {waitInfo}
       {opens && todo && (
         <DisclosureBody open={open} lazy id={stepsId}>
-          <RowStepsBody todoId={todo.id} steps={steps} original={original} />
+          <RowStepsBody todoId={todo.id} steps={steps} original={original} hasSession={taskChatAgents(todo).length > 0} />
         </DisclosureBody>
       )}
     </div>
@@ -372,6 +400,7 @@ function TaskProgressMeter({ meter: { value, total }, label, blocked, title, lab
 /** The task's line in Needs you when no card of its agent stands for it: what it waits for (a waiting one's, `wait`,
  *  #11090). */
 export function waitsLabel(todo: Todo, status: TodoStatus, wait?: WaitReason): string {
+  if (todo.view?.reason === "owner_decides" && !openAsk(todo) && !isDecision(todo) && !heldDelivery(todo)) return t("common.loading");
   if (todo.view?.reason === "stopped_unfinished") return t("assistant-tasks.stopped_unfinished_status");
   if (todo.wait != null) return waitSummary(todo.wait);
   if (todo.supervision?.state === "pending_review") return t("assistant-tasks.review_pending");
@@ -486,14 +515,23 @@ export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenC
   if (item.kind === "message") return <MessageCard item={item.item} />;
   const taskOpenAttr = item.kind === "task" && !nested ? { "data-counts-open": item.countsOpen ? "true" : "false" } : {};
   if (item.asks.length) {
-    const title = item.kind === "agent" ? waitingSessionTitle(item.session) : item.todo.title;
-    const open = () => item.kind === "agent" ? openWaitingSession(item.session) : openTask(item.todo.id);
+    const title = item.kind === "agent"
+      ? waitingSessionTitle(item.session)
+      : item.kind === "task"
+        ? item.todo.title
+        : "";
+    const open = () => {
+      if (item.kind === "agent") openWaitingSession(item.session);
+      else if (item.kind === "task") openTask(item.todo.id);
+    };
     return <div data-needs-row={rowKey} {...taskOpenAttr}>
-      {!nested && <button type="button" onClick={open} className="block max-w-full truncate px-1 text-left text-sm font-semibold hover:underline">{title}</button>}
+      {!nested && (item.kind !== "card" && <button type="button" onClick={open} className="block max-w-full truncate px-1 text-left text-sm font-semibold hover:underline">{title}</button>)}
       {item.asks.map((ix) => <InteractionCard key={ix.id} ix={ix} />)}
       {nested && item.kind === "task" && <OpenEntry title={title} onOpen={open} />}
     </div>;
   }
+  // Sessionless cards always carry one ask and return through the shared asks branch above.
+  if (item.kind === "card") return null;
   if (item.kind === "agent") {
     const { session } = item;
     return <button type="button" data-needs-row={rowKey} onClick={() => openWaitingSession(session)} className="flex items-center gap-2 rounded-control bg-field px-3 py-2 text-left text-sm">

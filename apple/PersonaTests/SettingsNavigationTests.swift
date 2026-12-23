@@ -62,6 +62,8 @@ struct SettingsNavigationTests {
         #expect(!SettingsPage.plugin("example", manager: "m-example").belongsToCurrentAssistant(in: model))
         #expect(!SettingsPage.connector("example", manager: "m-example").belongsToCurrentAssistant(in: model))
         #expect(!SettingsPage.channel("example", manager: "m-example").belongsToCurrentAssistant(in: model))
+        #expect(SettingsPage.mail().belongsToCurrentAssistant(in: model))
+        #expect(!SettingsPage.mail(manager: "m-example").belongsToCurrentAssistant(in: model))
     }
 
     @Test func oldRoutesRemainIndependentFromNewContainers() {
@@ -129,6 +131,7 @@ struct SettingsNavigationTests {
             ("prompts", .prompts),
             ("prompt", .prompts),
             ("newPrompt", .prompts),
+            ("preferences", .preferences),
             ("replySpeech", .replySpeech),
             ("ownerApproval", .ownerApproval),
             ("skills", .skills),

@@ -27,13 +27,21 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.decodeFromStream
 import okhttp3.HttpUrl
+import okhttp3.RequestBody
 import okhttp3.Response
 import okio.Buffer
+import okio.BufferedSink
 import okio.ForwardingSource
 import okio.buffer
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Uses the active pairing's authenticated route, including its certificate policy. */
 class HubSessionFiles internal constructor(
@@ -62,6 +70,10 @@ class HubSessionFiles internal constructor(
     },
     /** A POST for long-running remote copy/zip operations: the hub waits up to 10 minutes (`hub/fileedit.go`). */
     private val longEditPost: suspend (String, String) -> Response = editPost,
+    /** Streaming raw-body POST for `POST /api/v1/machines/{mid}/files?dest=dir` (`hub/upload.go`). */
+    private val uploadPost: suspend (String, RequestBody) -> Response = { _, _ -> throw UnsupportedOperationException("upload") },
+    /** A JSON POST with an explicit read timeout in seconds (git writes and PR operations). */
+    private val postFor: suspend (String, String, Long) -> Response = { path, body, _ -> post(path, body) },
 ) : SessionFiles {
     constructor(connection: OkHttpHubConnection, decoding: CoroutineDispatcher = Dispatchers.Default) :
         this(
@@ -76,11 +88,23 @@ class HubSessionFiles internal constructor(
             { path, seconds -> connection.request(path, "GET", null, buffered = false, readTimeoutSeconds = seconds) },
             { path, budget -> connection.consumeStream(path, emptyMap()) { readInlineFile(it, budget) } },
             { path, body -> connection.request(path, "POST", body.toRequestBody(JSON), readTimeoutSeconds = LONG_EDIT_TIMEOUT_SECONDS) },
+            { path, body ->
+                connection.request(
+                    path = path,
+                    method = "POST",
+                    body = body,
+                    readTimeoutSeconds = UPLOAD_TIMEOUT_SECONDS,
+                    writeTimeoutSeconds = UPLOAD_TIMEOUT_SECONDS,
+                )
+            },
+            { path, body, seconds -> connection.request(path, "POST", body.toRequestBody(JSON), readTimeoutSeconds = seconds) },
         )
 
     companion object {
         /** Aligns with iOS FileViewer's 120 s timeout for streaming file/download over slow links or large files. */
         const val DOWNLOAD_TIMEOUT_SECONDS = 120L
+        /** Per-socket read/write idle timeout for streaming directory uploads (`POST …/files?dest=dir`, up to 2 GiB). */
+        const val UPLOAD_TIMEOUT_SECONDS = 120L
         /** Past the hub's 2 minutes for file/convert (the node gives LibreOffice 90 s), as agent creation waits 130 s. */
         const val CONVERT_TIMEOUT_SECONDS = 130L
         /** Past the hub's 30 s for file/thumb (25 s at the node). */
@@ -95,6 +119,18 @@ class HubSessionFiles internal constructor(
         const val ARCHIVE_LIST_TIMEOUT_SECONDS = 65L
         /** Past the hub's 30 s budget for `fs/find` (aligned with web `INDEX_TIMEOUT_MS = 30_000`). */
         const val FIND_TIMEOUT_SECONDS = 35L
+        /** Past the hub's default 90 s proxy budget for `git/stage`, `git/switch`, and `git/stash`. */
+        const val GIT_WRITE_TIMEOUT_SECONDS = 100L
+        /** Past the hub's 5-minute budget for `git/commit` hooks (`server/internal/hub/git_routes.go`). */
+        const val GIT_COMMIT_TIMEOUT_SECONDS = 310L
+        /** Past the hub's 3-minute budget for `git/push` (`server/internal/hub/git_routes.go`). */
+        const val GIT_PUSH_TIMEOUT_SECONDS = 190L
+        /** Read timeout for `GET …/git/pr` (runs `gh pr view` and GraphQL review thread lookup on the node). */
+        const val GIT_PR_TIMEOUT_SECONDS = 65L
+        /** Past the hub's 2-minute budget for `git/pr` create (`server/internal/hub/git_routes.go`). */
+        const val GIT_PR_CREATE_TIMEOUT_SECONDS = 130L
+        /** Past the hub's 3-minute budget for `git/pr/merge` (`server/internal/hub/git_routes.go`). */
+        const val GIT_PR_MERGE_TIMEOUT_SECONDS = 190L
         private const val STREAM_BUFFER_BYTES = 64 * 1024
     }
 
@@ -170,12 +206,13 @@ class HubSessionFiles internal constructor(
             if (!response.isSuccessful) throw HubFailure.from(response)
             withContext(Dispatchers.IO) {
                 val _ = into.parentFile?.mkdirs()
+                // A part file moved into place at the end, as `download` into a file does below.
                 val part = File(into.path + ".part-" + System.nanoTime())
                 try {
                     val n = part.outputStream().use { out ->
                         copyResponseBody(response, out, onProgress)
                     }
-                    if (!part.renameTo(into)) throw IOException("rename")
+                    movePartIntoPlace(part, into)
                     n
                 } finally {
                     val _ = part.delete()
@@ -230,6 +267,170 @@ class HubSessionFiles internal constructor(
             if (!response.isSuccessful) throw HubFailure.from(response)
             withContext(decoding) {
                 try { JsonCodec.decodeFromString<SessionGitPull>(requireNotNull(response.body).string()) }
+                catch (error: SerializationException) { throw HubFailure(HubError.Protocol, retryable = false, cause = error) }
+            }
+        }
+    }
+
+    override fun writesGit(machineId: String) = GIT_WRITE_FEATURE in features()
+
+    override suspend fun branches(machineId: String, cwd: String): SessionGitBranches =
+        get(machineId, "git/branches", cwd)
+
+    override suspend fun pullRequest(machineId: String, cwd: String): SessionGitPullRequestAnswer =
+        get(machineId, "git/pr", cwd, timeout = GIT_PR_TIMEOUT_SECONDS)
+
+    override suspend fun stage(
+        machineId: String,
+        cwd: String,
+        paths: List<String>,
+        unstage: Boolean,
+    ): SessionGitWriteResult {
+        require(machineId.isNotBlank() && cwd.isNotBlank() && paths.isNotEmpty() && paths.all(String::isNotBlank))
+        return postGit(
+            machineId = machineId,
+            operation = "stage",
+            timeoutSeconds = GIT_WRITE_TIMEOUT_SECONDS,
+            body = buildJsonObject {
+                put("cwd", cwd)
+                putJsonArray("paths") { paths.forEach { add(it) } }
+                if (unstage) put("unstage", true)
+            },
+        )
+    }
+
+    override suspend fun commit(machineId: String, cwd: String, message: String): SessionGitWriteResult {
+        require(machineId.isNotBlank() && cwd.isNotBlank() && message.isNotBlank())
+        return postGit(
+            machineId = machineId,
+            operation = "commit",
+            timeoutSeconds = GIT_COMMIT_TIMEOUT_SECONDS,
+            body = buildJsonObject {
+                put("cwd", cwd)
+                put("message", message)
+            },
+        )
+    }
+
+    override suspend fun push(machineId: String, cwd: String, setUpstream: Boolean): SessionGitWriteResult {
+        require(machineId.isNotBlank() && cwd.isNotBlank())
+        return postGit(
+            machineId = machineId,
+            operation = "push",
+            timeoutSeconds = GIT_PUSH_TIMEOUT_SECONDS,
+            body = buildJsonObject {
+                put("cwd", cwd)
+                if (setUpstream) put("set_upstream", true)
+            },
+        )
+    }
+
+    override suspend fun switchBranch(
+        machineId: String,
+        cwd: String,
+        branch: String,
+        create: Boolean,
+        from: String?,
+    ): SessionGitWriteResult {
+        require(machineId.isNotBlank() && cwd.isNotBlank() && branch.isNotBlank())
+        return postGit(
+            machineId = machineId,
+            operation = "switch",
+            timeoutSeconds = GIT_WRITE_TIMEOUT_SECONDS,
+            body = buildJsonObject {
+                put("cwd", cwd)
+                put("branch", branch)
+                if (create) put("create", true)
+                from?.takeIf(String::isNotBlank)?.let { put("from", it) }
+            },
+        )
+    }
+
+    override suspend fun stash(
+        machineId: String,
+        cwd: String,
+        request: SessionGitStashRequest,
+    ): SessionGitWriteResult {
+        require(machineId.isNotBlank() && cwd.isNotBlank() && request.op != SessionGitStashOp.UNKNOWN)
+        if (request.op in setOf(SessionGitStashOp.APPLY, SessionGitStashOp.POP, SessionGitStashOp.DROP)) {
+            val idx = request.index
+            require(idx != null && idx >= 0)
+            require(!request.oid.isNullOrBlank())
+        }
+        return postGit(
+            machineId = machineId,
+            operation = "stash",
+            timeoutSeconds = GIT_WRITE_TIMEOUT_SECONDS,
+            body = buildJsonObject {
+                put("cwd", cwd)
+                put("op", request.op.wire)
+                request.index?.let { put("index", it) }
+                request.oid?.takeIf(String::isNotBlank)?.let { put("oid", it) }
+                request.message?.takeIf(String::isNotBlank)?.let { put("message", it) }
+                if (request.untracked) put("untracked", true)
+            },
+        )
+    }
+
+    override suspend fun createPullRequest(
+        machineId: String,
+        cwd: String,
+        request: SessionGitPrCreateRequest,
+    ): SessionGitPullRequestAnswer {
+        require(machineId.isNotBlank() && cwd.isNotBlank() && request.title.isNotBlank())
+        return postGit(
+            machineId = machineId,
+            operation = "pr",
+            timeoutSeconds = GIT_PR_CREATE_TIMEOUT_SECONDS,
+            body = buildJsonObject {
+                put("cwd", cwd)
+                put("title", request.title)
+                put("body", request.body)
+                request.base?.takeIf(String::isNotBlank)?.let { put("base", it) }
+                if (request.draft) put("draft", true)
+            },
+        )
+    }
+
+    override suspend fun mergePullRequest(
+        machineId: String,
+        cwd: String,
+        request: SessionGitPrMergeRequest,
+    ): SessionGitPullRequestAnswer {
+        require(machineId.isNotBlank() && cwd.isNotBlank() && request.number > 0)
+        if (!request.autoOff) {
+            val method = request.method
+            require(method != null && method != SessionGitMergeMethod.UNKNOWN)
+        }
+        return postGit(
+            machineId = machineId,
+            operation = "pr/merge",
+            timeoutSeconds = GIT_PR_MERGE_TIMEOUT_SECONDS,
+            body = buildJsonObject {
+                put("cwd", cwd)
+                put("number", request.number)
+                if (request.autoOff) {
+                    put("auto_off", true)
+                } else {
+                    request.method?.let { put("method", it.wire) }
+                    if (request.auto) put("auto", true)
+                }
+            },
+        )
+    }
+
+    private suspend inline fun <reified T> postGit(
+        machineId: String,
+        operation: String,
+        timeoutSeconds: Long,
+        body: JsonObject,
+    ): T {
+        val path = HttpUrl.Builder().scheme("https").host("example.com")
+            .addPathSegments("api/v1/machines").addPathSegment(machineId).addPathSegments("git/$operation").build().encodedPath
+        return postFor(path, body.toString(), timeoutSeconds).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            withContext(decoding) {
+                try { JsonCodec.decodeFromString<T>(requireNotNull(response.body).string()) }
                 catch (error: SerializationException) { throw HubFailure(HubError.Protocol, retryable = false, cause = error) }
             }
         }
@@ -342,6 +543,99 @@ class HubSessionFiles internal constructor(
     }
 
     override fun createsFolders(machineId: String) = FILE_MKDIR_FEATURE in features()
+
+    override fun uploadsFiles(machineId: String) = UPLOAD_DIR_FEATURE in features()
+
+    @OptIn(InternalCoroutinesApi::class)
+    override suspend fun upload(
+        machineId: String,
+        cwd: String,
+        directory: String,
+        name: String,
+        contentLength: Long,
+        openInput: () -> InputStream,
+        conflict: SessionMoveConflictPolicy?,
+        onProgress: (uploaded: Long, total: Long) -> Unit,
+    ): SessionUploadedFile {
+        require(machineId.isNotBlank() && directory.isNotBlank() && name.isNotBlank() && contentLength >= 0L)
+        val urlBuilder = HttpUrl.Builder().scheme("https").host("example.com")
+            .addPathSegments("api/v1/machines").addPathSegment(machineId).addPathSegments("files")
+            .addQueryParameter("name", name)
+            .addQueryParameter("dest", "dir")
+            .addQueryParameter("dir", directory)
+        if (cwd.isNotBlank()) urlBuilder.addQueryParameter("cwd", cwd)
+        when (conflict) {
+            SessionMoveConflictPolicy.KeepBoth -> urlBuilder.addQueryParameter("conflict", "keep")
+            SessionMoveConflictPolicy.Replace -> urlBuilder.addQueryParameter("conflict", "replace")
+            null -> Unit
+        }
+        val built = urlBuilder.build()
+        val path = built.encodedPath + "?" + built.encodedQuery
+        val cancelled = AtomicBoolean(false)
+        val activeInput = AtomicReference<InputStream?>(null)
+        val cancelRegistration = coroutineContext[Job]?.invokeOnCompletion(onCancelling = true) { cause ->
+            if (cause != null) {
+                cancelled.set(true)
+                val _ = runCatching { activeInput.get()?.close() }
+            }
+        }
+        val body = object : RequestBody() {
+            override fun contentType() = OCTET_STREAM
+            override fun contentLength() = contentLength
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) {
+                if (cancelled.get()) throw IOException("Upload cancelled")
+                val input = openInput()
+                activeInput.set(input)
+                try {
+                    input.use { stream ->
+                        val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                        var sent = 0L
+                        onProgress(0L, contentLength)
+                        while (sent < contentLength) {
+                            if (cancelled.get()) throw IOException("Upload cancelled")
+                            val maxRead = minOf(buffer.size.toLong(), contentLength - sent).toInt()
+                            val read = stream.read(buffer, 0, maxRead)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            if (cancelled.get()) throw IOException("Upload cancelled")
+                            sink.write(buffer, 0, read)
+                            sink.flush()
+                            sent += read
+                            onProgress(sent, contentLength)
+                        }
+                        if (cancelled.get()) throw IOException("Upload cancelled")
+                        if (sent != contentLength) {
+                            throw IOException("Upload stream ended after $sent of $contentLength bytes")
+                        }
+                        sink.flush()
+                    }
+                } finally {
+                    activeInput.compareAndSet(input, null)
+                }
+            }
+        }
+        return try {
+            uploadPost(path, body).use { response ->
+                if (!response.isSuccessful) throw HubFailure.from(response)
+                withContext(decoding) {
+                    try { JsonCodec.decodeFromString<SessionUploadedFile>(requireNotNull(response.body).string()) }
+                    catch (error: SerializationException) { throw HubFailure(HubError.Protocol, retryable = false, cause = error) }
+                }
+            }
+        } catch (failure: HubFailure) {
+            coroutineContext.ensureActive()
+            throw mapFileWriteConflict(failure, name) ?: failure
+        } catch (error: IOException) {
+            coroutineContext.ensureActive()
+            throw error
+        } catch (error: RuntimeException) {
+            coroutineContext.ensureActive()
+            throw error
+        } finally {
+            cancelRegistration?.dispose()
+        }
+    }
 
     override suspend fun makeFolder(machineId: String, cwd: String, directory: String, name: String): String {
         require(machineId.isNotBlank() && directory.isNotBlank() && name.isNotBlank())
@@ -512,14 +806,15 @@ class HubSessionFiles internal constructor(
             if (!response.isSuccessful) throw HubFailure.from(response)
             withContext(Dispatchers.IO) {
                 val _ = into.parentFile?.mkdirs()
-                // A part file renamed at the end: a download cut short never passes for the whole file.
+                // A part file moved into place at the end: a download cut short never passes for the whole file, and
+                // the file already there stays until the new one is complete.
                 // Its own part name: two pages fetching one file don't write into each other.
                 val part = File(into.path + ".part-" + System.nanoTime())
                 try {
                     val n = part.outputStream().use { out ->
                         copyResponseBody(response, out, onProgress)
                     }
-                    if (!part.renameTo(into)) throw IOException("rename")
+                    movePartIntoPlace(part, into)
                     n
                 } finally {
                     val _ = part.delete()
@@ -624,6 +919,20 @@ class HubSessionFiles internal constructor(
 }
 
 private val JSON = "application/json".toMediaType()
+private val OCTET_STREAM = "application/octet-stream".toMediaType()
+
+/**
+ * Moves a finished download's [part] file onto [into], replacing a file already there on every host. `File.renameTo`
+ * leaves an existing target alone on Windows and fails there (#32437), while Linux and Android replace it. The move is
+ * atomic where the file system can do that, so a reader sees the old file or the whole new one, never a mix.
+ */
+private fun movePartIntoPlace(part: File, into: File) {
+    try {
+        Files.move(part.toPath(), into.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(part.toPath(), into.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+}
 
 private fun mapFileWriteConflict(failure: HubFailure, fallbackName: String): Exception? {
     if (failure.status != 409) return null

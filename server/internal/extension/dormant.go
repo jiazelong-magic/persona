@@ -35,11 +35,21 @@ func (r *Registry) HoldModule(id string, off bool) bool {
 		delete(r.extensions, id)
 		changed = true
 	case !off && hold.builtin != nil:
-		if row := r.dormant[id]; row.Source == SourceBuiltin {
-			r.loadBuiltinRow(hold.builtin, row)
-			delete(r.dormant, id)
+		row := r.dormant[id]
+		if row.Source == SourceInstalled && r.handoffs[id] {
+			r.loadHandoff(context.Background(), hold.builtin, row)
+		} else {
+			if row.Source == SourceBuiltin {
+				r.loadBuiltinRow(hold.builtin, row)
+			} else if row.InstalledAt.IsZero() && hold.builtin.Record.InstalledAt.IsZero() {
+				// The module was off during Load, so no row was read for this fresh slot and the startup pass
+				// could not mark it. It still has no persisted owner when the module is switched back on.
+				r.markMemoryOnlyLocked(hold.builtin)
+			}
+			r.extensions[id] = hold.builtin
 		}
-		r.extensions[id], hold.builtin = hold.builtin, nil
+		hold.builtin = nil
+		delete(r.dormant, id)
 		changed = true
 	}
 	r.moduleHolds[id] = hold
@@ -56,14 +66,27 @@ func (r *Registry) ModuleHeld(id string) bool {
 	return r.moduleHolds[id].off
 }
 
-// holdsDormant: Load sets row aside. Its id is a held module's, and either the module is switched off or the row is a
-// built-in's that no registered built-in (cur) serves. Called with r.mu held.
+// holdsDormant: Load sets row aside when its module is switched off, or when it is a built-in's row that no
+// registered built-in (cur) serves. The second case does not require a moduleHolds entry: retiring a built-in's
+// registration must not turn its persisted row into an apparently free slot. Called with r.mu held.
 func (r *Registry) holdsDormant(row Record, cur *Extension) bool {
-	hold, held := r.moduleHolds[row.ID]
-	if !held {
-		return false
+	if r.moduleHolds[row.ID].off {
+		return true
 	}
-	return hold.off || row.Source == SourceBuiltin && (cur == nil || cur.Record.Source != SourceBuiltin)
+	return row.Source == SourceBuiltin && (cur == nil || cur.Record.Source != SourceBuiltin)
+}
+
+// dormantFor finds a held row by its public id, stable storage key or one of its aliases. Called with r.mu held.
+func (r *Registry) dormantFor(id string) (Record, bool) {
+	if row, ok := r.dormant[id]; ok {
+		return row, true
+	}
+	for _, row := range r.dormant {
+		if row.ID == id || row.StorageKey() == id || slices.Contains(row.Aliases, id) {
+			return row, true
+		}
+	}
+	return Record{}, false
 }
 
 // adoptDormant lets the new install row of preview pv take over the dormant row held of the same id, or refuses it

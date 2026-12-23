@@ -20,6 +20,7 @@ const restartBackIn = 3 * time.Second
 
 // beginStop runs once, when the stop is asked for, before the hub's context ends.
 func (h *Hub) beginStop() {
+	h.slot.Drain() // a release: clients' next requests go to the next slot, the ones under way finish first
 	if h.stopping.Swap(true) {
 		return
 	}
@@ -89,9 +90,7 @@ func (h *Hub) sendLiveText(c *client, machineID, sessionID string) {
 	}
 }
 
-func (h *Hub) forgetLiveText(machineID string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *Hub) forgetLiveTextLocked(machineID string) {
 	for k := range h.deltas {
 		if k[0] == machineID {
 			delete(h.deltas, k)

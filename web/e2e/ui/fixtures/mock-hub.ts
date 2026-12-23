@@ -98,6 +98,9 @@ export interface OpenAppOptions {
   storage?: Record<string, string>;
   apiOverride?: (path: string, request: Request) => unknown;
   onSocketMessage?: (message: Record<string, unknown>, send: (message: Record<string, unknown>) => void) => void;
+  /** A test's own answers for /api/v1 routes ahead of the defaults. Return undefined to let the fixture answer. A Buffer
+   *  body goes out as it is, with `contentType` (a picture); anything else as JSON. */
+  api?: (request: { path: string; method: string; body: unknown; search: string }) => { status?: number; body: unknown; contentType?: string } | undefined;
 }
 
 export type OpenAppFn = (options?: OpenAppOptions) => Promise<Page>;
@@ -132,6 +135,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         storage = {},
         apiOverride,
         onSocketMessage,
+        api: answer,
       } = options;
 
       if (viewport) await page.setViewportSize(viewport);
@@ -187,6 +191,11 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         const apiPath = reqUrl.pathname.replace(/^.*\/api\/v1/, "");
         const override = apiOverride?.(apiPath, route.request());
         if (override !== undefined) return route.fulfill({ json: override });
+        let ownBody: unknown;
+        try { ownBody = route.request().postDataJSON(); } catch { ownBody = undefined; }
+        const own = answer?.({ path: apiPath, method: route.request().method(), body: ownBody, search: reqUrl.search });
+        if (own && Buffer.isBuffer(own.body)) return route.fulfill({ status: own.status ?? 200, contentType: own.contentType ?? "application/octet-stream", body: own.body });
+        if (own) return route.fulfill({ status: own.status ?? 200, contentType: "application/json", body: JSON.stringify(own.body) });
         if (/\/file(?:\/|$)/.test(apiPath)) {
           return route.fulfill({ status: 200, contentType: "image/png", body: PNG_1X1 });
         }

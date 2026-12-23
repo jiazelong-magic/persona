@@ -7,7 +7,7 @@ import GameController
 #endif
 
 // The composer's @ list (#2319, workspaces #2599), the web's (web/src/lib/mentions.ts,
-// web/src/views/chat/ComposerPanel.tsx): files this chat's tools read or wrote and the session's folder (picking one
+// web/src/views/shell/chat/ComposerPanel.tsx): files this chat's tools read or wrote and the session's folder (picking one
 // types `@path `, which Claude Code and Codex read as that file; a query with a slash browses that folder on the
 // session's computer, and picking a folder keeps browsing), then the hub's workspaces in Persona's conversations and
 // its new conversation, then other agents' sessions. A direction, workspace or session goes as a <persona-context> before the
@@ -81,6 +81,8 @@ nonisolated struct MentionRow: Identifiable, Equatable, Sendable {
         case direction(DirectionMention)
         /// One of Persona's conversation's tasks: the next message goes straight to it (`TasksStore.routes`).
         case task(id: String)
+        /// A skill this chat can use (#6171): it goes with the message as the "/" list's pick does (`ContextRef.skill`).
+        case skill(CLISkill)
     }
 
     var id: String
@@ -95,6 +97,7 @@ nonisolated struct MentionRow: Identifiable, Equatable, Sendable {
     var isDirection: Bool { if case .direction = kind { true } else { false } }
     var isRole: Bool { if case .role = kind { true } else { false } }
     var isTask: Bool { if case .task = kind { true } else { false } }
+    var isSkill: Bool { if case .skill = kind { true } else { false } }
     var isContext: Bool { isWorkspace || isSession || isDirection }
     /// The groups a hairline separates.
     var group: Int {
@@ -105,6 +108,7 @@ nonisolated struct MentionRow: Identifiable, Equatable, Sendable {
         case .workspace: 1
         case .session: 2
         case .direction: 3
+        case .skill: 4
         }
     }
 }
@@ -348,6 +352,11 @@ nonisolated enum MentionRows {
         return rows.filter { name($0).lowercased().hasPrefix(f) } + rows.filter { !name($0).lowercased().hasPrefix(f) }
     }
 
+    /// The chat's skills as rows (#6171): the name, and what it does.
+    static func skillRows(_ skills: [CLISkill]) -> [MentionRow] {
+        skills.map { MentionRow(id: "skill:\($0.id)", name: $0.name, detail: $0.description ?? "", kind: .skill($0)) }
+    }
+
     static func directionRows(_ directions: [DirectionMention], query: String) -> [MentionRow] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return directions.prefix(8).map(\.row) }
@@ -439,7 +448,7 @@ nonisolated enum MentionRows {
     static func rows(query: String, cwd: String?, used: [String], listing: [FileEntry]?, sessions all: [Session],
                      except: SessionKey?, workspaces workspaceRows: [MentionRow] = [],
                      roles: [String: ModelRole] = [:],
-                     directions: [DirectionMention] = [], includeFiles: Bool = true,
+                     directions: [DirectionMention] = [], skills: [CLISkill] = [], includeFiles: Bool = true,
                      preferHerdrTabName: (Session) -> Bool = { _ in false }) -> [MentionRow] {
         let entries = listing ?? []
         if includeFiles, let target = browseTarget(query, cwd: cwd) {
@@ -479,8 +488,9 @@ nonisolated enum MentionRows {
                                   detail: sessionDetail(s, preferHerdrTabName: prefer), kind: .session(s.key)))
         }
         var rows = Array(out.prefix(limit))
-        // Give the directions their own allowance so a populated group keeps the existing Agent and workspace rows.
-        rows.insert(contentsOf: directionRows(directions, query: query), at: min(directionIndex, rows.count))
+        // Give the directions their own allowance so a populated group keeps the existing Agent and workspace rows; the
+        // chat's skills (#6171, already matched to the word: `SkillPicks.ranked`) theirs too, after the files.
+        rows.insert(contentsOf: skillRows(skills) + directionRows(directions, query: query), at: min(directionIndex, rows.count))
         return rows
     }
 }
@@ -513,6 +523,9 @@ struct MentionSource {
     /// Persona's conversation whose tasks lead the list (`MentionRows.taskRows`); a pick sends the next message straight
     /// to that task (`TasksStore.routes`). Nil: no task rows (an Agent's chat, a new conversation).
     var tasks: String? = nil
+    /// Where the chat's skills come from (#6171), read once each time the list opens; nil: none listed (the frozen Mac
+    /// and visionOS composers, Health's new conversation).
+    var skills: SkillSource? = nil
 }
 
 extension AppModel {
@@ -772,15 +785,51 @@ enum MentionTypedPick {
     }
 }
 
-/// The open @ list's hold on the composer field's keys (`EnvironmentValues.composerListKeys`): the same while it is the
-/// same list over the same @word, so the field is not drawn again for every update of the composer.
+/// An open composer suggestion list's hold on the field's hardware keys (`EnvironmentValues.composerListKeys`):
+/// either the `@` mention list (↑ ↓ Return, Tab, Escape) or the `/` slash list (Escape). Equal while it holds
+/// the same list for the same token/dismiss key, so the field is not redrawn on unrelated composer updates.
 nonisolated struct ComposerListKeys: Equatable {
-    let keys: MentionMenuKeys
-    let token: MentionToken
+    let keys: MentionMenuKeys?
+    let token: MentionToken?
+    let dismissID: String?
+    let onEscape: (@MainActor () -> Void)?
 
-    static func == (a: Self, b: Self) -> Bool { a.keys === b.keys && a.token == b.token }
+    init(keys: MentionMenuKeys, token: MentionToken) {
+        self.keys = keys
+        self.token = token
+        self.dismissID = nil
+        self.onEscape = nil
+    }
 
-    @MainActor func handle(_ press: KeyPress) -> KeyPress.Result { keys.handle(press, token: token) }
+    init(dismissID: String, onEscape: @escaping @MainActor () -> Void) {
+        self.keys = nil
+        self.token = nil
+        self.dismissID = dismissID
+        self.onEscape = onEscape
+    }
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.keys === b.keys && a.token == b.token && a.dismissID == b.dismissID
+    }
+
+    @MainActor func press(_ key: MentionKeyStep.Key) -> Bool {
+        if let keys, let token { return keys.press(key, token: token) }
+        guard key == .escape, let onEscape else { return false }
+        onEscape()
+        return true
+    }
+
+    @MainActor func handleEscape() -> Bool {
+        press(.escape)
+    }
+
+    @MainActor func handle(_ press: KeyPress) -> KeyPress.Result {
+        if let keys, let token { return keys.handle(press, token: token) }
+        guard let key = MentionKeyStep.key(press.key, modifiers: press.modifiers, composing: TypedText.composingFocused),
+              key == .escape, press.phase != .repeat
+        else { return .ignored }
+        return self.press(.escape) ? .handled : .ignored
+    }
 }
 
 /// The conversation's tasks for an open @ list, read outside any `body`: once when the list opens and again whenever
@@ -931,6 +980,8 @@ struct ComposerMentionMenu: View {
     var quote: (ContextRef) -> Void
     @State private var folders = MentionFolders()
     @State private var workspaces = MentionWorkspaces()
+    /// The chat's skills (#6171), read once while this list is open.
+    @State private var skills = SkillPicks()
     /// The chat's files as the list opened (the web's: the chat may grow meanwhile, the rows stay put).
     @State private var used: [String]?
     @State private var directions: [DirectionMention] = []
@@ -976,6 +1027,7 @@ struct ComposerMentionMenu: View {
             }
             .onChange(of: folders.revision) { _, _ in rebuild() }
             .onChange(of: workspaces.rows) { _, _ in rebuild() }
+            .onChange(of: skills.revision) { _, _ in rebuild() }
             .onChange(of: roles) { _, _ in rebuild() }
             .onChange(of: model.mentionDirectionCatalog(for: source), initial: true) { _, catalog in
                 directions = catalog?.targets() ?? []
@@ -996,6 +1048,10 @@ struct ComposerMentionMenu: View {
                 guard source.workspaces else { return }
                 await workspaces.load(api: model.api(source.machine.group), group: source.machine.group)
             }
+            .task(id: source.skills) {
+                guard let request = source.skills else { return }
+                await skills.load(request, api: model.api(request.group), cache: model.link(request.group)?.skillCatalogs)
+            }
             .task(id: source.roles ? AssistantSettingsRequestScope(model) : nil) {
                 guard source.roles else { return }
                 await model.modelRoles.load()
@@ -1014,7 +1070,9 @@ struct ComposerMentionMenu: View {
         let rows = MentionRows.rows(query: token.query, cwd: cwd, used: includeFiles ? used ?? [] : [], listing: listing,
                                     sessions: source.filter == .files ? [] : model.sessionsNow, except: source.except,
                                     workspaces: source.workspaces ? workspaces.rows : [], roles: roles,
-                                    directions: source.filter == nil ? directions : [], includeFiles: includeFiles,
+                                    directions: source.filter == nil ? directions : [],
+                                    skills: source.filter == nil && source.skills != nil && !browsing ? skills.ranked(token.query) : [],
+                                    includeFiles: includeFiles,
                                     preferHerdrTabName: { model.prefersHerdrTabName(for: $0) })
         // The conversation's tasks first, unless a slash browses a folder (that lists the folder alone). Ranked when the
         // word changes; in between their states update in place, so a row never moves under a finger.
@@ -1088,6 +1146,9 @@ struct ComposerMentionMenu: View {
             // The task's route chip over the composer (`ComposerTopSlot`, `RouteChip`) says where the message goes.
             guard let conversation = source.tasks else { return }
             withAnimation(Theme.Motion.state) { TasksStore.shared.routes[conversation] = id }
+            insert = ""
+        case .skill(let skill):
+            quote(.skill(skill))
             insert = ""
         }
         let r = token.replacing(in: text, with: insert)
@@ -1298,7 +1359,7 @@ struct MentionMenu: View {
                     .layoutPriority(2)
             } else {
                 Text(row.detail).font(Theme.Font.caption).foregroundStyle(.secondary)
-                    .truncationMode(row.isContext || row.isRole ? .tail : .head)
+                    .truncationMode(row.isContext || row.isRole || row.isSkill ? .tail : .head)
             }
             Spacer(minLength: Theme.Space.s)
             if row.isContext {
@@ -1325,6 +1386,7 @@ struct MentionMenu: View {
         case .workspace: Theme.Icon.folder
         case .file(_, let folder): folder ? Theme.Icon.folder : Theme.Icon.document
         case .task: Theme.Icon.routeToTask
+        case .skill: Theme.Icon.skills
         }
     }
 

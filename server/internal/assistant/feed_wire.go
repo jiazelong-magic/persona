@@ -2,24 +2,33 @@ package assistant
 
 import (
 	"context"
+	"maps"
+	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/db"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The feed's side of the root package (internal/assistant/feed): the component and its Host; what tasks.go's feed
 // route reads besides it (the 404 an extension's token gets, the clear window, the feed as the apps read it); and the
-// root's names for what tasks.go, profile.go and the root's tests call.
+// root's names for what tasks.go, profile.go, fleet_routes.go and the root's tests call.
 
 // feedOf is the Service's feed: a conversation feed's pages and its scope for an extension's token
 // (internal/assistant/feed). It holds no state, so each use makes it on the Service, a Service a test builds as a
 // literal too; and it is no Service method, so the move adds none (the root's feed method is the feed's items and
 // their plans, tasks.go).
 func feedOf(s *Service) *feed.Component { return feed.New(feedHost{s, s}) }
+
+// serveInteractionHistory is GET /api/v1/interactions/history (feed.Component.ServeInteractionHistory), under the
+// name fleet_routes.go registers.
+func (s *Service) serveInteractionHistory(w http.ResponseWriter, r *http.Request) {
+	feedOf(s).ServeInteractionHistory(w, r)
+}
 
 // errNoSuchConversation is the feed's 404 to an extension's token, as /sessions answers it for a chat it is not shown.
 var errNoSuchConversation = i18n.Err("hub-deleted_sessions.unknown")
@@ -33,16 +42,8 @@ type feedClearWindow struct {
 type feedClearWindowKey struct{}
 
 func (s *Service) feedClearWindow(ctx context.Context, conversation string, before bool, now time.Time) (feedClearWindow, error) {
-	window := feedClearWindow{now: now}
-	st, ok := s.store().(logicalConversationStore)
-	if !ok {
-		return window, nil
-	}
-	c, err := st.LogicalConversation(ctx, s.settings(ctx).MachineID, conversation)
-	if err == nil && c != nil && c.ClearFloorAt != nil {
-		window.at, window.before = c.ClearFloorAt, before
-	}
-	return window, err
+	at, err := feedwindow.ClearFloorAt(ctx, s.store(), s.settings(ctx).MachineID, conversation)
+	return feedClearWindow{at: at, now: now, before: at != nil && before}, err
 }
 
 // pagedFeed is a page of the conversation's feed (feed.Component.Page) in the clear window tasks.go's route puts in
@@ -75,7 +76,7 @@ func (s *Service) shownFeed(ctx context.Context, conversation string, items []Fe
 // extensionFeed is what of a feed's items and of the plans they name an extension's token is shown
 // (feed.ExtensionFeed), the plans as tasks.go keeps them.
 func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map[string]*TaskPlan) ([]FeedItem, map[string]*TaskPlan, func(TaskCard) bool) {
-	return feed.ExtensionFeed(feedOf(s), ctx, items, plans, planScope)
+	return feed.ExtensionFeed(feedOf(s), ctx, items, plans, planScope, s.todosSaid)
 }
 
 // planScope is what an extension's scope reads of a plan (feed.ExtensionFeed): its tasks' to-dos and directories, in
@@ -101,10 +102,6 @@ func (s *Service) feedHiddenFromExtension(ctx context.Context, id string) bool {
 func (s *Service) extensionViewConversations(ctx context.Context, list []proto.Session) []proto.Session {
 	return feedOf(s).ExtensionViewConversations(ctx, list)
 }
-
-// extensionViewHidden says whether live card id is one an extension's token is never shown (feed.ExtensionViewHidden;
-// tasks.go).
-func extensionViewHidden(id string) bool { return feed.ExtensionViewHidden(id) }
 
 // A brief's body as the scope filters it, which feed_scope_test.go builds and reads.
 type (
@@ -138,13 +135,23 @@ func (h feedHost) ExtensionHidesConversation(ctx context.Context, c proto.Sessio
 	return h.s.extensionHidesConversation(ctx, c)
 }
 
-func (h feedHost) ExtensionHidesInteraction(ctx context.Context, rec db.InteractionRecord) bool {
-	return h.s.extensionHidesInteraction(ctx, rec)
+// InteractionStore is the fleet's store, guarded (fleetStore), and machine as the fleet names it (fleetMachine).
+func (h feedHost) InteractionStore(machine string) (feed.InteractionStore, string) {
+	st := h.s.fleetStore()
+	if st == nil {
+		return nil, machine
+	}
+	if m, ok := h.s.fleetMachine(machine); ok {
+		machine = m.ID
+	}
+	return st, machine
 }
 
 func (h feedHost) IsAssistantRow(c proto.Session) bool { return h.s.isAssistantRow(c) }
 
-func (h feedHost) IsLogicalOfflineRow(row proto.Session) bool { return h.s.isLogicalOfflineRow(row) }
+func (h feedHost) IsLogicalOfflineRow(row proto.Session) bool {
+	return h.s.logicalHistory().IsLogicalOfflineRow(row)
+}
 
 func (h feedHost) KeptFeed(conversation string, keep func(it FeedItem, planAt *time.Time, planOpen bool) bool) []FeedItem {
 	var items []FeedItem
@@ -181,7 +188,7 @@ func (h feedHost) LaterTodos(ctx context.Context) (map[string]string, bool) {
 }
 
 func (h feedHost) LogicalRowSpace(ctx context.Context, row proto.Session) (string, bool) {
-	return h.s.logicalRowSpace(ctx, row)
+	return h.s.logicalHistory().LogicalRowSpace(ctx, row)
 }
 
 func (h feedHost) MachineAllowed(ctx context.Context, machine string, id string) bool {
@@ -222,8 +229,15 @@ func (h feedHost) SessionTodos(want map[[2]string]bool) map[[2]string][]string {
 	return held
 }
 
+// Shown presents a page of a paged or open-feed read. Those reads cover a clipped window or a clear floor, so the
+// inbox's send and filing facts are projected onto the response only: a read of old, cleared data must not repair
+// stored rows. Full and raw reads keep shownFeed's durable reconciliation.
 func (h feedHost) Shown(ctx context.Context, conversation string, items []FeedItem) []FeedItem {
-	return h.s.shownFeed(ctx, conversation, items)
+	for i, item := range items {
+		items[i] = h.s.presentFeedItem(ctx, readTaskNotice(item), nil)
+	}
+	items = feed.PresentMessageCards(ctx, items, h.s.inboxCardDoneAt)
+	return h.s.logicalHistory().FilterArchivedFeed(ctx, conversation, items)
 }
 
 func (h feedHost) TodoOpen(id string) bool {
@@ -233,4 +247,14 @@ func (h feedHost) TodoOpen(id string) bool {
 
 func (h feedHost) TodosHidden(ctx context.Context, ids []string) map[string]bool {
 	return h.s.todosHidden(ctx, ids, nil)
+}
+
+func (s *Service) todosSaid(texts []string) [][]string {
+	s.todos.mu.RLock()
+	titles := make(map[string]string, len(s.todos.todos))
+	for id, t := range s.todos.todos {
+		titles[id] = t.Title
+	}
+	s.todos.mu.RUnlock()
+	return taskview.Said(texts, maps.All(titles))
 }

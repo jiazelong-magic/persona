@@ -125,7 +125,7 @@ func TestMeetingTurnIsSideExchange(t *testing.T) {
 	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 300*time.Millisecond); len(got) != 0 {
 		t.Fatalf("a meeting turn was pushed: %+v", got)
 	}
-	if !s.turnsBook().startOf("mac/s1").IsZero() {
+	if !s.turnsBook().StartOf("mac/s1").IsZero() {
 		t.Fatal("the meeting turn is in the turn tracker")
 	}
 	s.triageTurn(context.Background(), s.newWorkView(context.Background()), "mac", done)
@@ -211,14 +211,13 @@ func TestMeetingTurnSessionlessAgentCalls(t *testing.T) {
 		t.Helper()
 		args := json.RawMessage(`{}`)
 		if name == "phone_notify" {
-			// Pass P0 so outside a meeting turn phone_notify qualifies under the default decision-rights gate and reaches AppPhone.
-			args = json.RawMessage(`{"push_level":"P0"}`)
+			args = json.RawMessage(`{"push_level":"P0"}`) // held by the gate outside meeting turns; the test checks only that it is not refused
 		}
 		return s.mcpCall(ctx, "server", "", name, args, false)
 	}
-	// toPhone: the call went on to the phone (the fake hub has none, and says so).
+	// toPhone: the call got past the meeting-turn refusal to the phone_notify gate (which holds it without a session).
 	toPhone := func(res proto.ToolResult) bool {
-		return len(res.Content) > 0 && strings.Contains(res.Content[0].Text, "phone.call")
+		return !res.IsError && len(res.Content) > 0
 	}
 	attachment := func() error {
 		_, err := s.mailAttachment(ctx, "server", proto.MailAttachmentRequest{})
@@ -319,7 +318,7 @@ func TestMeetingTurnStuckEnds(t *testing.T) {
 	}
 	// The attendee after the restart: its computer and row as the module's attendee check reads them, and no turn
 	// settling (its verdict on them is the module's TestAttendeeVerdict).
-	if h := (recordingHost{again.s}); h.TurnSettling(ref.MachineID, ref.SessionID, time.Now().Add(time.Minute)) {
+	if h := (recordingHost{s: again.s}); h.TurnSettling(ref.MachineID, ref.SessionID, time.Now().Add(time.Minute)) {
 		t.Fatal("the attendee after the restart is settling")
 	} else if _, found, err := h.AttendeeRow(ctx, ref.MachineID, ref.SessionID); err != nil || !found {
 		t.Fatalf("the attendee's row after the restart: %v %v", found, err)

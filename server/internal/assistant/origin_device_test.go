@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 
@@ -101,27 +100,6 @@ func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
 	s.setConversationOriginDevice("qa-nowhere", "dev_android_a")
 	if got := s.connectorCallContext(ctx, "qa-nowhere"); got.Track != "" || got.OriginDeviceID != "" {
 		t.Fatalf("unknown conversation: %+v", got)
-	}
-}
-
-func TestSanitizeOriginDeviceID(t *testing.T) {
-	cases := []struct {
-		in, want string
-	}{
-		{"dev_0123456789ab", "dev_0123456789ab"},
-		{"  dev_trimmed  ", "dev_trimmed"},
-		{"", ""},
-		{"   ", ""},
-		{"dev with space", ""},
-		{"dev\nnewline", ""},
-		{"dev\x00nul", ""},
-		{strings.Repeat("a", 129), ""},
-		{strings.Repeat("a", 128), strings.Repeat("a", 128)},
-	}
-	for _, tc := range cases {
-		if got := sanitizeOriginDeviceID(tc.in); got != tc.want {
-			t.Errorf("sanitizeOriginDeviceID(%q) = %q, want %q", tc.in, got, tc.want)
-		}
 	}
 }
 
@@ -232,5 +210,39 @@ func TestScheduledTurnClearsOriginDeviceOnReusedConversation(t *testing.T) {
 	}
 	if got := s.connectorCallContext(ctx, "conv1"); got.OriginDeviceID != "" {
 		t.Fatalf("after DeviceAssistantSend to existing session: OriginDeviceID = %q, want empty", got.OriginDeviceID)
+	}
+}
+
+func TestVoiceDelegatedTurnAttendedThenClearedByUnattendedTurn(t *testing.T) {
+	ctx := context.Background()
+	s, _, _ := infoUseService(t)
+
+	// 1. Live voice delegation carries verified paired OriginDeviceID with Human=false (voice is not Human-elevated).
+	if _, err := s.SendParams(ctx, SendParams{
+		MachineID:      "m1",
+		SessionID:      "qa-main",
+		Params:         map[string]any{"text": "帮我给 Claude Duet 发消息", "client_msg_id": "voice-1122334455667788"},
+		Human:          false,
+		OriginDeviceID: "dev_phone_voice",
+	}); err != nil {
+		t.Fatalf("voice SendParams: %v", err)
+	}
+	got := s.connectorCallContext(ctx, "qa-main")
+	if got.Track != "main" || got.TrackKind != "" || got.OriginDeviceID != "dev_phone_voice" {
+		t.Fatalf("after voice turn: connectorCallContext = %+v, want track=main track_kind=\"\" origin_device_id=dev_phone_voice", got)
+	}
+
+	// 2. Subsequent unattended / scheduled / channel turn (empty OriginDeviceID) immediately clears origin_device_id
+	//    so Ensemble and other connectors continue blocking unattended background writes.
+	if _, err := s.SendParams(ctx, SendParams{
+		MachineID: "m1",
+		SessionID: "qa-main",
+		Params:    map[string]any{"text": "定时巡检任务"},
+	}); err != nil {
+		t.Fatalf("unattended SendParams: %v", err)
+	}
+	got = s.connectorCallContext(ctx, "qa-main")
+	if got.OriginDeviceID != "" {
+		t.Fatalf("after unattended turn: OriginDeviceID = %q, want empty", got.OriginDeviceID)
 	}
 }

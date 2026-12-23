@@ -1,6 +1,7 @@
 package scheduledrun
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/runtimebusy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -42,8 +44,9 @@ const legacyRunnerBusyText = "runner conversation still running"
 
 // busyDeferCodes are the coded refusals that mean "the conversation/runner cannot take this message now and will
 // later": the target is working or compacting, an external adapter is busy, a runtime is away or handing over,
-// the node is restarting, or Codex refused to open a thread whose turn still holds its writer lock. runtimebusy.Refusal additionally covers the Antigravity pool/upgrade/cold-start codes
-// and any coded refusal that says delivered:"none" and retryable:true.
+// the node is restarting, Codex refused to open a thread whose turn still holds its writer lock, or Antigravity's
+// Persona tools have not finished loading yet (#30730). runtimebusy.Refusal additionally covers the Antigravity
+// pool/upgrade/cold-start codes and runtime-busy codes that say delivered:"none" and retryable:true.
 var busyDeferCodes = []string{
 	assistantwire.CodeConversationBusy,
 	"adapter_busy",
@@ -52,6 +55,7 @@ var busyDeferCodes = []string{
 	"handover",
 	"node_restarting",
 	assistantwire.CodeCodexWriterBusy,
+	proto.CodeAgyMCPUnavailable,
 }
 
 // IsBusyRefusal reports whether err is a confirmed-undelivered busy/retirement refusal that the scheduler may defer
@@ -109,6 +113,9 @@ func confirmedNotDelivered(err error) bool {
 func busyRefusalCode(err error) bool {
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code != "" {
+		if re.Code == proto.CodeAgyMCPUnavailable {
+			return agyMCPUnavailableRetryable(re.Data)
+		}
 		for _, code := range busyDeferCodes {
 			if re.Code == code {
 				return true
@@ -119,6 +126,26 @@ func busyRefusalCode(err error) bool {
 		return true
 	}
 	return false
+}
+
+// agyMCPUnavailableRetryable excludes deterministic agy_mcp_unavailable failures (explicit retryable:false or
+// discovery_failed/missing_tools) from busy deferral while preserving rolling-upgrade compatibility when retryable
+// is omitted.
+func agyMCPUnavailableRetryable(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var data struct {
+		Retryable *bool  `json:"retryable"`
+		Reason    string `json:"reason"`
+	}
+	if json.Unmarshal(raw, &data) != nil {
+		return true
+	}
+	if data.Reason == "discovery_failed" || data.Reason == "missing_tools" {
+		return false
+	}
+	return data.Retryable == nil || *data.Retryable
 }
 
 // ClassifyDispatchError maps a dispatch error to its closed recovery kind.

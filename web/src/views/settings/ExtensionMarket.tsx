@@ -14,10 +14,17 @@ import {
   GITHUB_TOKEN_URL, isGitHubMarket, type Catalog, type CatalogItem, type Market, type MarketPreview,
 } from "../../lib/extension-market";
 import {
+  currentHubScope,
   discoverExtensions,
+  dismissStarterPack,
   findCatalogOffer,
+  findStarterPack,
+  hasPreservedMembers,
+  isStarterPackDismissed,
   offerClientTierBadge,
   offerProvenanceBadge,
+  resolvePackMemberStatus,
+  starterPackScopeKey,
   type OfferBadgeTone,
   type TaskOffer,
   type TaskOfferClientTier,
@@ -27,7 +34,8 @@ import { listExtensions, pointText, type ExtensionPermission } from "../../lib/e
 import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { extRoot } from "../../lib/extension-api";
 import { useScopedAssistant } from "../../lib/useScopedAssistant";
-import { PackMemberRow, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
+import { PackMemberRow, UninstallDialog, useInstalledMembers } from "./integrations/ExtensionPack";
+import { StarterPackCard } from "./StarterPackCard";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast, useNow } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { ExtensionDownloads, packageDownloads } from "../../ui/ExtensionDownloads";
@@ -166,6 +174,7 @@ export function MarketCatalog({
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [tokenFor, setTokenFor] = useState<Market | null>(null);
+  const [dismissedPackId, setDismissedPackId] = useState("");
   const seq = useRef(0);
   const offerCtrlRef = useRef<AbortController | null>(null);
   const load = (refresh = false) => {
@@ -205,6 +214,12 @@ export function MarketCatalog({
   const unread = market ? !!markets.find((m) => m.id === market)?.error : markets.length > 0 && broken.length === markets.length;
   const hasDiscoverFilters = zeroConfigOnly || tierFilter !== "all";
   const showDiscoverBar = !error && (offers.length > 0 || hasDiscoverFilters);
+  const starterScopeKey = starterPackScopeKey(currentHubScope(), client.managerId);
+  const onOfficialMarket = !market || markets.some((m) => m.id === market && m.official);
+  const starterPack = !error && !updating && !q.trim() && onOfficialMarket && !hasDiscoverFilters
+    ? findStarterPack(data)
+    : null;
+  const showStarterPack = starterPack !== null && dismissedPackId !== starterPack.id && !isStarterPackDismissed(starterScopeKey, starterPack.id);
   const resetDiscoverFilters = () => {
     setZeroConfigOnly(false);
     setTierFilter("all");
@@ -317,10 +332,23 @@ export function MarketCatalog({
         // token a quiet way to the markets page, where it is set
         m.official ? (
           <div key={m.id} className="mb-3">
-            <p title={m.error} className="flex items-start gap-2 px-1 text-[12px] leading-relaxed text-ink-3">
-              <Icon name="info" size={13} className="mt-0.5 shrink-0" />
-              {t("settings-extensionmarket.official_unreachable")}
-            </p>
+            <div className="flex flex-wrap items-center gap-2 px-1">
+              <p title={m.error} className="flex min-w-0 flex-1 items-start gap-2 text-[12px] leading-relaxed text-ink-3">
+                <Icon name="info" size={13} className="mt-0.5 shrink-0" />
+                <span>{t("settings-extensionmarket.official_unreachable")}</span>
+              </p>
+              <Button
+                tone="secondary"
+                size="sm"
+                icon="retry"
+                busy={loading}
+                testId="official-market-retry"
+                onClick={() => load(true)}
+                className="shrink-0 whitespace-nowrap"
+              >
+                {t("settings-extensionmarket.retry")}
+              </Button>
+            </div>
             {wantsGitHubToken(m) && onManageMarkets && (
               <button type="button" onClick={onManageMarkets} className="mt-1 block max-w-full truncate pr-1 pl-[25px] text-[11.5px] text-ink-3 underline underline-offset-2 hover:text-ink-2">
                 {t("settings-extensionmarket.official_token_link")}
@@ -336,6 +364,17 @@ export function MarketCatalog({
             {wantsGitHubToken(m) && <TokenHint onFix={() => setTokenFor(m)} />}
           </div>
         ),
+      )}
+
+      {showStarterPack && (
+        <StarterPackCard
+          pack={starterPack}
+          onPreview={() => onOpen(starterPack)}
+          onDismiss={() => {
+            dismissStarterPack(starterScopeKey, starterPack.id);
+            setDismissedPackId(starterPack.id);
+          }}
+        />
       )}
 
       <Group title={data && !error && !updating ? t("settings-extensionmarket.extension_count", { count: visibleExtensions.length }) : t("settings-extensionmarket.extensions")}>
@@ -804,8 +843,8 @@ function PermissionRow({ p, tone }: { p: ExtensionPermission; tone?: "orange" })
     <div className="flex items-start gap-2.5 px-4 py-2.5">
       <Icon name={permissionIcon(p.key)} size={14} className={cx("mt-0.5 shrink-0", tone === "orange" ? "text-orange" : "text-ink-3")} />
       <div className="min-w-0">
-        <div className="text-[13px] text-ink">{p.title}</div>
-        {p.detail && <div className="mt-0.5 text-[11.5px] leading-snug break-words text-ink-3">{p.detail}</div>}
+        <div className="text-meta text-ink">{p.title}</div>
+        {p.detail && <div className="mt-0.5 text-submeta leading-snug break-words text-ink-3">{p.detail}</div>}
       </div>
     </div>
   );
@@ -816,8 +855,21 @@ function PermissionRow({ p, tone }: { p: ExtensionPermission; tone?: "orange" })
  *  consent, so it is agreed to for that one). */
 export function PreviewDialog({ pv, offer, client, managerName, onClose, onAgree }: { pv: MarketPreview; offer?: TaskOffer | null; client: ScopedAssistantClient; managerName?: string; onClose: () => void; onAgree: () => Promise<void> }) {
   // A pack's members named (#4122): the ones installed with it by their manifests, the ones already here by the installed list.
-  const memberNames = new Map(useInstalledNames(!!pv.manifest.extension_pack?.length, client));
-  for (const { manifest } of pv.bundle ?? []) memberNames.set(manifest.id, manifest.name);
+  const { members: installedMembers, loaded: installedLoaded } = useInstalledMembers(!!pv.manifest.extension_pack?.length, client);
+  const memberNames = new Map<string, string>();
+  for (const [id, info] of installedMembers) memberNames.set(id, info.name);
+  const bundleById = new Map<string, MarketPreview>();
+  for (const entry of pv.bundle ?? []) {
+    memberNames.set(entry.manifest.id, entry.manifest.name);
+    bundleById.set(entry.manifest.id, entry);
+  }
+  const memberStatuses = new Map(
+    (pv.manifest.extension_pack ?? []).map((member) => [
+      member.id,
+      resolvePackMemberStatus(member, installedLoaded ? installedMembers : undefined, bundleById, pv.pack_member_states),
+    ]),
+  );
+  const showPreservedNotice = hasPreservedMembers(memberStatuses.values());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const now = useNow(1000);
@@ -859,10 +911,10 @@ export function PreviewDialog({ pv, offer, client, managerName, onClose, onAgree
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-baseline gap-x-2">
-              <span className="text-[14px] font-semibold text-ink">{m.name}</span>
+              <span className="text-meta font-semibold text-ink">{m.name}</span>
               <span className="font-mono text-[12px] text-ink-2">{previewVersion(pv)}</span>
             </div>
-            <div className="mt-0.5 text-[11.5px] text-ink-3">
+            <div className="mt-0.5 text-submeta text-ink-3">
               <span className="font-mono">{m.id}</span>
               {m.publisher && <> · {m.publisher}</>}
             </div>
@@ -873,10 +925,10 @@ export function PreviewDialog({ pv, offer, client, managerName, onClose, onAgree
                 <OfferClientTierPill tier={offer.client_tier} compact />
               </div>
             )}
-            {m.description && <p className="mt-1.5 text-[12.5px] leading-relaxed text-ink-2">{m.description}</p>}
+            {m.description && <p className="mt-1.5 text-meta leading-relaxed text-ink-2">{m.description}</p>}
           </div>
         </div>
-        {managerName && <p className="rounded-[8px] bg-inset px-3 py-2 text-[12px] leading-relaxed text-ink-2 shadow-hairline" data-for-manager>{t("settings-extensionmarket.for_manager", { name: managerName })}</p>}
+        {managerName && <p className="rounded-[8px] bg-inset px-3 py-2 text-meta leading-relaxed text-ink-2 shadow-hairline" data-for-manager>{t("settings-extensionmarket.for_manager", { name: managerName })}</p>}
         {pv.rename_from && (
           <Group title={t("lib-extension-market.rename_title")} footer={renameConsent(pv)}>
             <Row label={t("lib-extension-market.rename_from")} mono>{pv.rename_from}</Row>
@@ -884,11 +936,11 @@ export function PreviewDialog({ pv, offer, client, managerName, onClose, onAgree
           </Group>
         )}
         {pv.upgrade && pv.more_permissions && (
-          <p className="rounded-[8px] bg-red-tint px-3 py-2 text-[12px] leading-relaxed text-red">{t("settings-extensionmarket.more_permissions")}</p>
+          <p className="rounded-[8px] bg-red-tint px-3 py-2 text-meta leading-relaxed text-red">{t("settings-extensionmarket.more_permissions")}</p>
         )}
         {pv.upgrade && !!pv.added_permissions?.length && (
           <div>
-            <div className="mb-1 px-1 text-[11.5px] font-medium text-orange">{t("settings-extensionmarket.added")}</div>
+            <div className="mb-1 px-1 text-submeta font-medium text-orange">{t("settings-extensionmarket.added")}</div>
             <div className="divide-y divide-line overflow-hidden rounded-control bg-orange-tint shadow-hairline">
               {pv.added_permissions.map((p) => (
                 <PermissionRow key={p.key + p.title} p={p} tone="orange" />
@@ -897,13 +949,31 @@ export function PreviewDialog({ pv, offer, client, managerName, onClose, onAgree
           </div>
         )}
         <div>
-          <div className="mb-1 px-1 text-[11.5px] font-medium text-ink-3">{pv.upgrade ? t("settings-extensionmarket.new_version_can") : t("settings-extensionmarket.can_title")}</div>
+          <div className="mb-1 px-1 text-submeta font-medium text-ink-3">{pv.upgrade ? t("settings-extensionmarket.new_version_can") : t("settings-extensionmarket.can_title")}</div>
           <div className="divide-y divide-line overflow-hidden rounded-control bg-inset shadow-hairline">
-            {pv.permissions.length ? pv.permissions.map((p) => <PermissionRow key={p.key + p.title} p={p} />) : <p className="px-4 py-2.5 text-[12.5px] text-ink-2">{t("settings-extensionmarket.no_permissions")}</p>}
+            {pv.permissions.length ? pv.permissions.map((p) => <PermissionRow key={p.key + p.title} p={p} />) : <p className="px-4 py-2.5 text-meta text-ink-2">{t("settings-extensionmarket.no_permissions")}</p>}
           </div>
         </div>
         {!!pv.depends?.length && <Group title={t("settings-extensionmarket.depends")}>{pv.depends.map((d) => <Row key={d.id} label={d.name || d.id} hint={d.version}>{dependencyText(d)}</Row>)}</Group>}
-        {!!m.extension_pack?.length && <Group title={t("settings-extensionmarket.pack_members")}>{m.extension_pack.map((p) => <PackMemberRow key={p.id} member={p} name={memberNames.get(p.id)} />)}</Group>}
+        {!!m.extension_pack?.length && (
+          <>
+            {showPreservedNotice && (
+              <p
+                role="note"
+                data-pack-preserved-notice=""
+                className="flex items-start gap-2 rounded-control bg-inset px-3 py-2 text-label leading-relaxed text-ink-2 shadow-hairline"
+              >
+                <Icon name="info" size={13} className="mt-0.5 shrink-0 text-ink-3" />
+                <span>{t("settings-extensionmarket.pack_preserved_notice")}</span>
+              </p>
+            )}
+            <Group title={t("settings-extensionmarket.pack_members")}>
+              {m.extension_pack.map((p) => (
+                <PackMemberRow key={p.id} member={p} name={memberNames.get(p.id)} status={memberStatuses.get(p.id)} />
+              ))}
+            </Group>
+          </>
+        )}
         {!!pv.bundle?.length && (
           <Group title={t("settings-extensionmarket.bundle")} footer={t("settings-extensionmarket.bundle_footer")}>
             {pv.bundle.map((b) => (
@@ -921,15 +991,15 @@ export function PreviewDialog({ pv, offer, client, managerName, onClose, onAgree
         )}
         {!!pv.unresolved?.length && <p role="alert" className="text-red">{t("settings-extensionmarket.unresolved", { items: pv.unresolved.join(t("settings-extensionmarket.list_separator")) })}</p>}
         {pv.warnings?.map((w) => (
-          <p key={w} className="flex items-start gap-1.5 text-[12px] leading-relaxed text-orange">
+          <p key={w} className="flex items-start gap-1.5 text-meta leading-relaxed text-orange">
             <Icon name="info" size={13} className="mt-0.5 shrink-0" />
             {w}
           </p>
         ))}
-        <p className="text-[11.5px] leading-relaxed text-ink-3">
+        <p className="text-submeta leading-relaxed text-ink-3">
           {expired ? t("settings-extensionmarket.preview_expired") : t("settings-extensionmarket.preview_valid", { count: Math.ceil(left / 60000) })}
         </p>
-        {error && <p className="rounded-[8px] bg-red-tint px-3 py-2 text-[12px] break-words text-red">{t("settings-extensionmarket.not_done", { error })}</p>}
+        {error && <p className="rounded-[8px] bg-red-tint px-3 py-2 text-meta break-words text-red">{t("settings-extensionmarket.not_done", { error })}</p>}
       </div>
     </Dialog>
   );

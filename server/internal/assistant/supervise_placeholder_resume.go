@@ -174,7 +174,7 @@ func (s *Service) clearPlaceholderState(ctx context.Context, todo string, remove
 	}
 	if removeEntry {
 		delete(b.doc.Turns, todo)
-		delete(b.closed, SessionRef{MachineID: e.Machine, SessionID: e.Session})
+		b.proofs.ClearClosed(e.Machine, e.Session)
 	} else {
 		e.State = turnBefore
 		e.Placeholder = nil
@@ -234,7 +234,6 @@ func (s *Service) placeholderTargetState(ctx context.Context, t Todo, last proto
 	if !reached {
 		return proto.Session{}, placeholderDefer
 	}
-	fresh = s.rowsProven(fresh)
 	gone := supersededAgents(t, fresh)
 	expected := 0
 	for _, a := range t.Agents {
@@ -242,7 +241,7 @@ func (s *Service) placeholderTargetState(ctx context.Context, t Todo, last proto
 			expected++
 		}
 	}
-	active := currentTaskAgents(fresh, gone)
+	active := s.proveStoppedAgents(ctx, t, currentTaskAgents(fresh, gone))
 	if expected == 0 || len(active) != expected {
 		return proto.Session{}, placeholderDefer
 	}

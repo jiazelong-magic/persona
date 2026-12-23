@@ -55,7 +55,7 @@ export function FileCards({ files, mid, align = "end", cwd, onOpenFile, resolveD
           type="button"
           aria-expanded={all}
           onClick={() => setAll((v) => !v)}
-          className="flex max-w-[360px] min-w-0 items-center gap-1.5 rounded-[12px] bg-inset px-3 py-2 text-meta text-accent shadow-hairline hover:bg-hover"
+          className="flex max-w-[360px] min-w-0 items-center gap-1.5 rounded-[12px] bg-inset px-3 py-2 text-meta text-accent-ink shadow-hairline hover:bg-hover"
           data-testid="file-cards-more"
         >
           {all ? t("chat-attachedphotos.files_less") : t("chat-attachedphotos.files_more", { count: files.length - FOLDED })}
@@ -326,6 +326,7 @@ function DocumentCard({
             decoding="async"
             onLoad={(e) => isDarkPage(e.currentTarget) && setFailed(true)}
             onError={() => setFailed(true)}
+            errorOnSignFailure
             className="max-h-full max-w-full rounded-[4px] bg-white object-contain shadow-hairline"
           />
         )}

@@ -32,7 +32,7 @@ const item = {
 
 test('Personal To-dos discovery uses the selected manager and keeps one home in each rollout state', () => {
   const input = {
-    features, assistantTasksKernel: true, defaultManager: 'assistant', targetManager: manager,
+    features, defaultManager: 'assistant', targetManager: manager,
     roster: [
       { id: 'assistant', online: true, tasks_contracts_v1: true, module_features: ['modules', 'module.personal-todos'] },
       { id: manager, online: true, tasks_contracts_v1: true, module_features: ['modules'] },
@@ -42,9 +42,7 @@ test('Personal To-dos discovery uses the selected manager and keeps one home in 
   assert.equal(resolvePersonalTodosSource(input), 'core_tasks');
   assert.equal(resolvePersonalTodosSource({ ...input, targetManager: 'assistant' }), 'personal_todos');
   assert.equal(resolvePersonalTodosSource({ ...input, targetManager: 'old' }), 'legacy');
-  assert.equal(resolvePersonalTodosSource({ ...input, targetManager: 'assistant', assistantTasksKernel: false }), 'legacy');
-  assert.equal(resolvePersonalTodosSource({ assistantTasksKernel: true }), 'legacy');
-  assert.equal(resolvePersonalTodosSource({ features, assistantTasksKernel: true, defaultManager: manager, targetManager: manager }), 'personal_todos');
+  assert.equal(resolvePersonalTodosSource({ features, defaultManager: manager, targetManager: manager }), 'legacy');
   assert.equal(resolvePersonalTodosSource({ ...input, roster: input.roster.slice(1), targetManager: 'other' }), 'legacy');
 });
 
@@ -79,7 +77,13 @@ test('Personal To-dos list preserves server buckets and validates item identity'
   assert.deepEqual(parsePersonalTodoPage({ items: [item], due }), { items: [item], due });
   assert.deepEqual(parsePersonalTodoPage({ items: null }).items, []);
   assert.equal(parsePersonalTodoPage({ items: [item] }).due, undefined);
-  assert.throws(() => parsePersonalTodoPage({ todos: [item] }), /invalid_personal_todos_response/);
+  // #38498 MA P1: the strict N-1 collection fallback answers the legacy {todos} envelope; the personal
+  // decoder must understand it instead of dropping the fallback page.
+  assert.deepEqual(parsePersonalTodoPage({ todos: [item] }).items, [item]);
+  assert.deepEqual(parsePersonalTodoPage({ todos: null }).items, []);
+  assert.throws(() => parsePersonalTodoPage({ items: 'not-an-array' }), /invalid_personal_todos_response/);
+  assert.throws(() => parsePersonalTodoPage({ todos: 'not-an-array' }), /invalid_personal_todos_response/);
+  assert.throws(() => parsePersonalTodoPage({ weird: [item] }), /invalid_personal_todos_response/);
   assert.equal(parsePersonalTodoItemResponse({ item }, id), item);
   assert.throws(() => parsePersonalTodoItemResponse({ item }, 'todo_other'), /invalid_personal_todos_response/);
 });

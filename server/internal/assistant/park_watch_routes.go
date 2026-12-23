@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"net/http"
 	"time"
 
@@ -42,7 +43,7 @@ func (a watchControlAdapter) AuthorizeCheck(ctx context.Context, id string, park
 		return false, "", "watch_inactive", nil
 	}
 	watch := *w
-	a.s.parkWatchApprovedRisk(&watch)
+	watch.Risk, _ = parkwatch.FileRisk(watch.Command, a.s.repositoryConfig)
 	allowed, reason, err := a.s.authorizeParkWatchExecution(ctx, a.st, t, p, &watch)
 	return allowed, watch.Risk, reason, err
 }
@@ -50,14 +51,23 @@ func (a watchControlAdapter) PutWatch(ctx context.Context, row db.ParkWatchRow) 
 	return a.st.PutParkWatch(ctx, row)
 }
 func (a watchControlAdapter) StopLedger(ctx context.Context, id string, parkAt time.Time) error {
-	_, _, err := a.s.updateSupervision(ctx, id, func(v *Supervision) bool {
+	cancelledWait := false
+	_, changed, err := a.s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		held := v.parking()
 		if held == nil || !held.At.Equal(parkAt) {
 			return false
 		}
 		held.WatchStopped = true
+		if held.AgentWait != nil && held.AgentWait.Outcome == "" {
+			held.AgentWait.Outcome = agentWaitOutcomeCancelled
+			held.ParkEndedAt = time.Now().UTC()
+			cancelledWait = true
+		}
 		return true
 	})
+	if err == nil && changed && cancelledWait {
+		a.s.startAgentWaitSweep(ctx, time.Now())
+	}
 	return err
 }
 func (a watchControlAdapter) ControlWatch(ctx context.Context, id string, parkAt time.Time, stop bool, now time.Time) (bool, error) {
@@ -66,7 +76,7 @@ func (a watchControlAdapter) ControlWatch(ctx context.Context, id string, parkAt
 
 func (s *Service) parkWatchRoutes() {
 	for _, action := range []string{"check", "stop"} {
-		s.handle("POST /api/v1/todos/{id}/watch/"+action, func(w http.ResponseWriter, r *http.Request) {
+		taskRoutesOf(s).HandleWave0S1("POST /api/v1/todos/{id}/watch/"+action, func(w http.ResponseWriter, r *http.Request) {
 			st, _ := s.store().(parkWatchStore)
 			routinecheck.ServeWatchControl(w, r, action, watchControlAdapter{s: s, st: st})
 		})

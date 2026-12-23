@@ -18,6 +18,8 @@ type fact struct {
 	cancelledAt *time.Time
 	phase       assistantwire.TaskPhase
 	supervision string
+	held        bool
+	heldUntil   time.Time
 }
 
 func decorate(t *testing.T, sessions []proto.Session, facts []fact, now time.Time) {
@@ -29,7 +31,7 @@ func decorateDedup(t *testing.T, sessions []proto.Session, facts []fact, now tim
 	t.Helper()
 	convworkapply.DecorateAt(sessions, now, func(yield convworkapply.TodoYield) {
 		for _, f := range facts {
-			yield(f.origin, f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision)
+			yield(f.origin, f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.held, f.heldUntil)
 		}
 	}, dedup)
 }
@@ -60,7 +62,7 @@ func TestDecorateAggregatesEverySourceOnce(t *testing.T) {
 				{RunID: "w1", Running: true, Status: proto.WorkflowRunning},
 				{RunID: "w2", Status: proto.WorkflowFailed, EndedAt: recent},
 			},
-			Background: []proto.BackgroundTask{{ID: "b1", Kind: proto.BackgroundTaskKindShell}},
+			Background: []proto.BackgroundTask{{ID: "b1", Kind: proto.BackgroundTaskKindShell}, {ID: "service", Kind: "shell", Daemon: true}},
 			Hierarchy:  &proto.SessionHierarchy{Children: &proto.SessionChildren{Working: 1, NeedsYou: 1}},
 		},
 	}
@@ -114,6 +116,8 @@ func TestTodoSupervisionAndWaitingPhase(t *testing.T) {
 		noWork   bool
 	}{
 		{"supervision needs user", fact{origin: "c", supervision: "needs_user"}, 0, 1, false},
+		{"held decision excluded", fact{origin: "c", supervision: "needs_user", phase: assistantwire.TaskPhaseWaiting, held: true}, 0, 0, true},
+		{"held decision keeps running agent", fact{origin: "c", supervision: "needs_user", phase: assistantwire.TaskPhaseWorking, held: true}, 1, 0, false},
 		{"supervision user check", fact{origin: "c", supervision: "user_check"}, 0, 1, false},
 		{"parked", fact{origin: "c", supervision: "parked"}, 0, 0, true},
 		{"supervision cancelled", fact{origin: "c", supervision: "cancelled"}, 0, 0, true},

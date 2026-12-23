@@ -4,7 +4,7 @@
 // polling of Settings › Devices › Connect a new device) and asks, on the same screen, whether it is yours (…/confirm | …/reject). With
 // `confirm` it opens straight at that question for a computer already waiting to be confirmed (the main conversation's
 // "Confirm computer"), and offers a new link if that computer is not online.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import {
   addBody,
@@ -14,6 +14,7 @@ import {
   canAddComputer,
   COMPUTER_OSES,
   confirmStage,
+  defaultComputerName,
   isPending,
   knownOS,
   LINK_LINUX_DOC,
@@ -36,6 +37,7 @@ import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import { documentPage, visiblePoll } from "../../lib/visible-poll";
 import type { Machine } from "../../lib/types";
 import { Button, copyText, Dialog, IconButton, Menu, Spinner, useMenu, type MenuItem } from "../../ui/atoms";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { NARROW, useMedia } from "../../ui/media-query";
 import { Field, inputClass, Segmented } from "../assistant/parts";
@@ -60,7 +62,9 @@ type Outcome = "confirmed" | "rejected" | null;
 
 export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { open: boolean; onClose: () => void; onSSHAdded?: () => void; again?: PendingComputer | null; confirm?: PendingComputer | null }) {
   const [os, setOS] = useState<ComputerOS>("mac");
-  const [name, setName] = useState("");
+  const [name, setName] = useState(() => defaultComputerName("mac"));
+  const [nameCustomized, setNameCustomized] = useState(false);
+  const [nameOpen, setNameOpen] = useState(false);
   const [code, setCode] = useState<ComputerCodeReply | null>(null);
   // the manager the code was asked for (a new computer's `add.manager`; none for a new code, or a hub without a roster)
   const [asked, setAsked] = useState<string | undefined>(undefined);
@@ -74,6 +78,9 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
   const [tooMany, setTooMany] = useState(false);
   const [removing, setRemoving] = useState("");
   const [sshOpen, setSSHOpen] = useState(false);
+  const namePanelId = useId();
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const nameCustomizedRef = useRef(false);
   const seen = useRef(false);
   // Only the latest pair-codes request may land: a reply to one made before the dialog closed or switched computers is dropped.
   const seq = useRef(0);
@@ -129,6 +136,7 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
       if (mine !== seq.current) return;
       setError(addErrorText(e));
       setTooMany(e instanceof ApiError && e.code === "too_many_pending");
+      if (e instanceof ApiError && e.code === "invalid_name") setNameOpen(true);
     } finally {
       if (mine === seq.current) setBusy(false);
     }
@@ -140,14 +148,30 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
     if (!open) return;
     reset();
     setSSHOpen(false);
+    setNameOpen(false);
+    setNameCustomized(false);
+    nameCustomizedRef.current = false;
     setAsked(undefined);
-    setName("");
     if (again) {
+      setName("");
       setOS(knownOS(listed.find((m) => m.id === again.id)?.os, again.id) ?? "mac");
       void make({ machine: again.id });
-    } else if (confirm) setOS(knownOS(listed.find((m) => m.id === confirm.id)?.os, confirm.id) ?? "mac");
-    else setOS("mac");
+    } else if (confirm) {
+      setName("");
+      setOS(knownOS(listed.find((m) => m.id === confirm.id)?.os, confirm.id) ?? "mac");
+    } else {
+      setOS("mac");
+      setName(defaultComputerName("mac"));
+    }
   }, [open, again?.id, confirm?.id]);
+
+  useEffect(() => {
+    if (!nameOpen) return;
+    const input = nameInputRef.current;
+    if (!input) return;
+    input.focus();
+    if (!nameCustomizedRef.current) input.select();
+  }, [nameOpen]);
 
   const id = code?.machine ?? confirm?.id ?? "";
   const fromStore = listed.find((m) => m.id === id);
@@ -212,7 +236,7 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
   // add.manager), said on the screens that wait for it
   const under = code ? addedUnder(asked, code, listed.find((m) => m.id === code.machine)?.manager) : null;
   const underNote = under ? (
-    <p role="status" data-added-under={under} className="rounded-[8px] bg-orange-tint px-3 py-2 text-[12.5px] leading-relaxed text-ink">
+    <p role="status" data-added-under={under} className="rounded-[8px] bg-orange-tint px-3 py-2 text-tree-row leading-relaxed text-ink">
       {t("machines-addcomputer.added_under", { name: roster?.managers.find((m) => m.id === under)?.name ?? under })}
     </p>
   ) : null;
@@ -221,7 +245,7 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
   const showSSH = canSSH && !busy && !code && !again && !confirm;
   let body: React.ReactNode;
   let footer: React.ReactNode = (
-    /* ui-placement-ok: closes the add-computer dialog */
+    /* closes the add-computer dialog */
     <Button tone="quiet" onClick={onClose}>
       {t("machines-addcomputer.close")}
     </Button>
@@ -238,11 +262,16 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
         <span className="mb-1 flex size-11 items-center justify-center rounded-full bg-field text-ink-3">
           <Icon name="machine" size={19} />
         </span>
-        <p className="max-w-[340px] text-[13px] leading-relaxed text-ink-2">{t("machines-addcomputer.assistant_offline", { name: offline.manager.name })}</p>
+        <p className="max-w-[340px] text-meta leading-relaxed text-ink-2">{t("machines-addcomputer.assistant_offline", { name: offline.manager.name })}</p>
       </div>
     );
   } else if (!code && !confirm) {
     const trimmed = name.trim();
+    const selectOS = (next: ComputerOS) => {
+      setOS(next);
+      if (!nameCustomized) setName(defaultComputerName(next));
+    };
+    const toggleExpanded = () => setNameOpen((o) => !o);
     const submit = () => trimmed && !busy && rosterKnown && void make(addBody(trimmed, os, target), os);
     body = (
       <form
@@ -253,24 +282,45 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
         }}
       >
         <div>
-          <span className="mb-1 block text-[12px] font-medium text-ink-2">{t("machines-addcomputer.os")}</span>
-          <Segmented<ComputerOS> label={t("machines-addcomputer.os")} value={os} onChange={setOS} options={COMPUTER_OSES.map((v) => ({ v, label: t(`machines-addcomputer.os_${v}`) }))} />
+          <span className="mb-1 block text-label font-medium text-ink-2">{t("machines-addcomputer.os")}</span>
+          <Segmented<ComputerOS> label={t("machines-addcomputer.os")} value={os} onChange={selectOS} options={COMPUTER_OSES.map((v) => ({ v, label: t(`machines-addcomputer.os_${v}`) }))} />
         </div>
-        <Field label={t("machines-addcomputer.name")} note={t("machines-addcomputer.name_note")}>
-          <input
-            className={inputClass}
-            value={name}
-            maxLength={NAME_MAX}
-            autoFocus
-            placeholder={t(`machines-addcomputer.name_placeholder_${os}`)}
-            onChange={(e) => setName(e.target.value)}
-          />
-        </Field>
+        <div data-custom-name>
+          <DisclosureHeader
+            open={nameOpen}
+            onToggle={toggleExpanded}
+            controls={namePanelId}
+            className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-control px-1 text-label font-medium text-ink-2 transition-colors hover:text-ink"
+          >
+            <span className="shrink-0">{t("machines-addcomputer.custom_name")}</span>
+            {!nameOpen && trimmed && (
+              <span className="ml-auto min-w-0 truncate font-normal text-ink-3" data-default-name-preview>
+                {trimmed}
+              </span>
+            )}
+          </DisclosureHeader>
+          <DisclosureBody open={nameOpen} id={namePanelId} className="pt-2">
+            <Field label={t("machines-addcomputer.name")} note={t("machines-addcomputer.name_note")}>
+              <input
+                ref={nameInputRef}
+                className={inputClass}
+                value={name}
+                maxLength={NAME_MAX}
+                placeholder={t(`machines-addcomputer.name_placeholder_${os}`)}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setNameCustomized(true);
+                  nameCustomizedRef.current = true;
+                }}
+              />
+            </Field>
+          </DisclosureBody>
+        </div>
         {tooMany && blocking.length > 0 ? (
           <TooMany machines={blocking} removing={removing} onRemove={(m) => void remove(m)} />
         ) : (
           error && (
-            <p role="alert" className="rounded-[8px] bg-red-tint px-3 py-2 text-[12.5px] leading-relaxed text-red">
+            <p role="alert" className="rounded-[8px] bg-red-tint px-3 py-2 text-tree-row leading-relaxed text-red">
               {error}
             </p>
           )
@@ -279,12 +329,12 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
     );
     footer = (
       <>
-        {/* ui-placement-ok: cancels the add-computer form */}
+        {/* cancels the add-computer form */}
         <Button tone="quiet" onClick={onClose}>
           {t("machines-addcomputer.cancel")}
         </Button>
         {/* busy until the roster says whose the computer will be (the first moments after a reload) */}
-        {/* ui-placement-ok: submits the add-computer form */}
+        {/* submits the add-computer form */}
         <Button tone="primary" disabled={!trimmed} busy={busy || !rosterKnown} onClick={submit}>
           {t("machines-addcomputer.next")}
         </Button>
@@ -293,7 +343,7 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
   } else if (outcome === "confirmed" || stage === "connected") {
     body = <Result icon="check" tone="text-green" title={t("machines-addcomputer.confirmed", { name: shown })} hint={t("machines-addcomputer.confirmed_hint")} />;
     footer = (
-      /* ui-placement-ok: closes the add-computer dialog after confirmation */
+      /* closes the add-computer dialog after confirmation */
       <Button tone="primary" onClick={onClose}>{t("machines-addcomputer.done")}</Button>
     );
   } else if (outcome === "rejected" || stage === "gone") {
@@ -306,7 +356,7 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
       />
     );
     footer = (
-      /* ui-placement-ok: closes the add-computer dialog after rejection */
+      /* closes the add-computer dialog after rejection */
       <Button tone="primary" onClick={onClose}>{t("machines-addcomputer.done")}</Button>
     );
   } else if (stage === "joined" && machine) {
@@ -317,19 +367,19 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
           <Icon name="machine" size={19} />
         </span>
         <p className="text-[14px] font-medium text-ink">{t("machines-addcomputer.joined", { name: shown })}</p>
-        {about && <p className="text-[12px] text-ink-3">{about}</p>}
+        {about && <p className="text-label text-ink-3">{about}</p>}
         {underNote}
-        <p className="max-w-[340px] text-[12.5px] leading-relaxed text-ink-2">{t("machines-addcomputer.joined_hint")}</p>
-        {error && <p role="alert" className="text-[12.5px] text-red">{error}</p>}
+        <p className="max-w-[340px] text-tree-row leading-relaxed text-ink-2">{t("machines-addcomputer.joined_hint")}</p>
+        {error && <p role="alert" className="text-tree-row text-red">{error}</p>}
       </div>
     );
     footer = (
       <>
-        {/* ui-placement-ok: host-protected pairing rejection inside confirmation dialog */}
+        {/* host-protected pairing rejection inside confirmation dialog */}
         <Button tone="secondary" busy={answering === "reject"} disabled={!!answering} onClick={() => void answer("reject")}>
           {t("machines-addcomputer.reject")}
         </Button>
-        {/* ui-placement-ok: host-protected pairing confirmation inside confirmation dialog */}
+        {/* host-protected pairing confirmation inside confirmation dialog */}
         <Button tone="primary" busy={answering === "confirm"} disabled={!!answering} onClick={() => void answer("confirm")}>
           {t("machines-addcomputer.confirm")}
         </Button>
@@ -342,22 +392,22 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
           <Icon name="machine" size={19} />
         </span>
         <p className="text-[14px] font-medium text-ink">{t("machines-addcomputer.offline", { name: shown })}</p>
-        <p className="max-w-[340px] text-[12.5px] leading-relaxed text-ink-2">{t(canAdd ? "machines-addcomputer.offline_hint" : "machines-addcomputer.offline_hint_old")}</p>
-        {error && <p role="alert" className="text-[12.5px] text-red">{error}</p>}
+        <p className="max-w-[340px] text-tree-row leading-relaxed text-ink-2">{t(canAdd ? "machines-addcomputer.offline_hint" : "machines-addcomputer.offline_hint_old")}</p>
+        {error && <p role="alert" className="text-tree-row text-red">{error}</p>}
       </div>
     );
     footer = (
       <>
-        {/* ui-placement-ok: closes the offline confirmation dialog */}
+        {/* closes the offline confirmation dialog */}
         <Button tone="quiet" onClick={onClose}>
           {t("machines-addcomputer.close")}
         </Button>
-        {/* ui-placement-ok: host-protected removal of an unrecognised computer */}
+        {/* host-protected removal of an unrecognised computer */}
         <Button tone="secondary" busy={answering === "reject"} disabled={!!answering || busy} onClick={() => void answer("reject")}>
           {t("machines-addcomputer.remove")}
         </Button>
         {canAdd && (
-          /* ui-placement-ok: requests a fresh pairing link for the offline computer */
+          /* requests a fresh pairing link for the offline computer */
           <Button tone={machine?.error_code === "never_connected" ? "primary" : "secondary"} busy={busy} disabled={!!answering} onClick={() => void make({ machine: id })}>
             {t("machines-addcomputer.new_link")}
           </Button>
@@ -367,9 +417,9 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
   } else if (stage === "expired") {
     body = (
       <div className="flex flex-col items-center gap-3 py-8 text-center">
-        <p className="text-[13px] text-ink-2">{t("machines-addcomputer.expired")}</p>
-        {error && <p role="alert" className="text-[12.5px] text-red">{error}</p>}
-        {/* ui-placement-ok: generates a replacement pairing code after expiry */}
+        <p className="text-meta text-ink-2">{t("machines-addcomputer.expired")}</p>
+        {error && <p role="alert" className="text-tree-row text-red">{error}</p>}
+        {/* generates a replacement pairing code after expiry */}
         <Button tone="primary" busy={busy} onClick={() => void make({ machine: id })}>
           {t("machines-addcomputer.new_code")}
         </Button>
@@ -393,7 +443,7 @@ export function AddComputer({ open, onClose, onSSHAdded, again, confirm }: { ope
           pinnedOrder={devicesPlacement.pinned}
           moreOrder={devicesPlacement.more}
         />
-        <div className="flex items-center justify-between gap-3 rounded-[10px] bg-field px-3 py-2.5 text-[12.5px] text-ink-2">
+        <div className="flex items-center justify-between gap-3 rounded-[10px] bg-field px-3 py-2.5 text-tree-row text-ink-2">
           <span className="flex min-w-0 items-center gap-2">
             <Spinner />
             <span className="truncate">{t("machines-addcomputer.waiting", { name: shown })}</span>
@@ -474,7 +524,7 @@ function Instructions({
         <Step n={1}>{t("machines-addcomputer.windows_step_get")}</Step>
         <Step n={2}>{t("machines-addcomputer.windows_step_run")}</Step>
         <Command line={windowsCommand(code.pair_url)} label={t("machines-addcomputer.copy_command")} copyVis={copyVis} />
-        <p className="pl-7 text-[11.5px] leading-relaxed text-ink-3">{t("machines-addcomputer.windows_note")}</p>
+        <p className="pl-7 text-submeta leading-relaxed text-ink-3">{t("machines-addcomputer.windows_note")}</p>
       </Steps>
     );
   }
@@ -485,12 +535,12 @@ function Instructions({
   for (const id of moreOrder) {
     if (id === DEVICES_COPY_SETUP) {
       macMoreItems.push(
-        // ui-placement-ok: overflow row for projected copy-setup action
+        // overflow row for projected copy-setup action
         { key: "copy-setup", label: t("machines-addcomputer.copy_link"), icon: "copy", onSelect: () => void copyText(code.pair_url) },
       );
     } else if (id === DEVICES_SHARE_SETUP && share) {
       macMoreItems.push(
-        // ui-placement-ok: overflow row for projected share-setup action
+        // overflow row for projected share-setup action
         { key: "share-setup", label: t("machines-addcomputer.share_link"), icon: "send", onSelect: shareAction },
       );
     }
@@ -511,7 +561,7 @@ function Instructions({
             id === DEVICES_COPY_SETUP ? (
               copyVis === "pinned" && (
                 <span key={id} data-ui-placement={DEVICES_COPY_SETUP} className="inline-flex">
-                  {/* ui-placement-ok: projected copy-setup action */}
+                  {/* projected copy-setup action */}
                   <Button icon="copy" onClick={() => void copyText(code.pair_url)}>
                     {t("machines-addcomputer.copy_link")}
                   </Button>
@@ -519,7 +569,7 @@ function Instructions({
               )
             ) : shareVis === "pinned" && share ? (
               <span key={id} data-ui-placement={DEVICES_SHARE_SETUP} className="inline-flex">
-                {/* ui-placement-ok: projected share-setup action */}
+                {/* projected share-setup action */}
                 <Button icon="send" onClick={shareAction}>
                   {t("machines-addcomputer.share_link")}
                 </Button>
@@ -528,10 +578,10 @@ function Instructions({
           )}
           {macMoreItems.length > 0 && (
             <>
-              {/* ui-placement-ok: overflow menu trigger for tucked setup copy/share actions */}
+              {/* overflow menu trigger for tucked setup copy/share actions */}
               <IconButton icon="more" label={t("machines-addcomputer.copy_link")} active={Boolean(macMenu.anchor)} onClick={macMenu.open} />
               {macMenu.anchor && (
-                /* ui-placement-ok: overflow menu for projected setup copy/share actions */
+                /* overflow menu for projected setup copy/share actions */
                 <Menu anchor={macMenu.anchor} onClose={macMenu.close} align="right" items={macMoreItems} />
               )}
             </>
@@ -548,7 +598,7 @@ function Steps({ children }: { children: React.ReactNode }) {
 
 function Step({ n, children }: { n: number; children: React.ReactNode }) {
   return (
-    <div className="flex items-start gap-2.5 text-[13px] leading-relaxed text-ink">
+    <div className="flex items-start gap-2.5 text-meta leading-relaxed text-ink">
       <span className="mt-px flex size-[18px] shrink-0 items-center justify-center rounded-full bg-accent-tint text-[11px] font-semibold text-accent-ink tabular-nums">{n}</span>
       <span className="min-w-0">{children}</span>
     </div>
@@ -560,10 +610,10 @@ function Command({ line, label, copyVis }: { line: string; label: string; copyVi
   const menu = useMenu();
   return (
     <div className="ml-7 flex items-start gap-2 rounded-[16px] bg-inset p-2 pl-3">
-      <code className="min-w-0 flex-1 select-all break-all py-1 font-mono text-[11.5px] leading-relaxed text-ink">{line}</code>
+      <code className="min-w-0 flex-1 select-all break-all py-1 font-mono text-submeta leading-relaxed text-ink">{line}</code>
       {copyVis === "pinned" && (
         <span data-ui-placement={DEVICES_COPY_SETUP} className="inline-flex">
-          {/* ui-placement-ok: projected copy-setup command action */}
+          {/* projected copy-setup command action */}
           <Button icon="copy" onClick={() => void copyText(line)}>
             {label}
           </Button>
@@ -571,16 +621,16 @@ function Command({ line, label, copyVis }: { line: string; label: string; copyVi
       )}
       {copyVis === "more" && (
         <>
-          {/* ui-placement-ok: overflow menu trigger for tucked copy-setup command action */}
+          {/* overflow menu trigger for tucked copy-setup command action */}
           <IconButton icon="more" label={label} active={Boolean(menu.anchor)} onClick={menu.open} />
           {menu.anchor && (
-            /* ui-placement-ok: overflow menu for projected copy-setup command action */
+            /* overflow menu for projected copy-setup command action */
             <Menu
               anchor={menu.anchor}
               onClose={menu.close}
               align="right"
               items={[
-                // ui-placement-ok: overflow row for projected copy-setup command action
+                // overflow row for projected copy-setup command action
                 { key: "copy-command", label, icon: "copy", onSelect: () => void copyText(line) },
               ]}
             />
@@ -597,18 +647,18 @@ function TooMany({ machines, removing, onRemove }: { machines: Machine[]; removi
   const never = machines.every(neverConnected);
   return (
     <div role="alert" className="flex flex-col gap-2 rounded-[8px] bg-orange-tint px-3 py-2.5" data-too-many>
-      <p className="text-[12.5px] leading-relaxed text-ink">
+      <p className="text-tree-row leading-relaxed text-ink">
         {t(never ? "machines-addcomputer.too_many_never" : "machines-addcomputer.too_many_waiting", { count: machines.length })}
       </p>
       <ul className="flex flex-col gap-1">
         {machines.map((m) => (
           <li key={m.id} className="flex min-h-8 items-center gap-2">
             <Icon name="machine" size={13} className="shrink-0 text-ink-3" />
-            <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink">{m.name}</span>
-            <span className="shrink-0 text-[11.5px] whitespace-nowrap text-ink-3">
+            <span className="min-w-0 flex-1 truncate text-tree-row text-ink">{m.name}</span>
+            <span className="shrink-0 text-submeta whitespace-nowrap text-ink-3">
               {neverConnected(m) ? t("machines-addcomputer.never_connected") : m.online ? t("machines-addcomputer.waiting_confirm") : t("machines-addcomputer.offline_short")}
             </span>
-            {/* ui-placement-ok: removes a blocking pending computer from the too-many-pending recovery list */}
+            {/* removes a blocking pending computer from the too-many-pending recovery list */}
             <Button tone="secondary" busy={removing === m.id} disabled={!!removing} onClick={() => onRemove(m)}>
               {t("machines-addcomputer.remove")}
             </Button>
@@ -624,7 +674,7 @@ function Result({ icon, tone, title, hint }: { icon: "check" | "trash"; tone: st
     <div className="flex flex-col items-center gap-2 py-8 text-center">
       <Icon name={icon} size={28} stroke={2.2} className={tone} />
       <p className="text-[14px] font-medium text-ink">{title}</p>
-      <p className="max-w-[340px] text-[12px] leading-relaxed text-ink-3">{hint}</p>
+      <p className="max-w-[340px] text-label leading-relaxed text-ink-3">{hint}</p>
     </div>
   );
 }
@@ -640,8 +690,8 @@ function Busy() {
 function Failure({ text, onRetry }: { text: string; onRetry: () => void }) {
   return (
     <div className="flex flex-col items-center gap-3 py-6 text-center">
-      <p role="alert" className="text-[13px] text-red">{text}</p>
-      {/* ui-placement-ok: retries failed pairing code request */}
+      <p role="alert" className="text-meta text-red">{text}</p>
+      {/* retries failed pairing code request */}
       <Button onClick={onRetry}>{t("machines-addcomputer.retry")}</Button>
     </div>
   );

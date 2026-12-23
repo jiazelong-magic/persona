@@ -650,7 +650,7 @@ struct AssistantView: View {
                     case "avatars": showAvatars = true
                     case "knowledge": showKnowledge = true
                     case "todos": showTodos = true
-                    case "health": showHealth = healthShellPage != nil
+                    case "health": showHealth = model.showsHealthDestination
                     // `-openAssistantPage space:<slug>`: that space's home; `space-new`: the new space form (screenshots).
                     case .some(let p) where p.hasPrefix("space:"): present(.space(String(p.dropFirst("space:".count))))
                     case "space-new": present(.newSpace)
@@ -684,7 +684,7 @@ struct AssistantView: View {
                 case "routines": show(.routines)
                 case "knowledge": show(.knowledge)
                 case "profile": show(.profile)
-                case "health": backToRoot(); showHealth = healthShellPage != nil // the page itself, for its screenshots
+                case "health": backToRoot(); showHealth = model.showsHealthDestination // the page itself, for its screenshots
                 case "recordings": show(.recordings)
                 // the former Notifications page: the Inbox's History tab (#22964)
                 case "notifications": model.inboxHistory = InboxHistoryRequest(focus: nil); show(.inbox)
@@ -884,7 +884,7 @@ struct AssistantView: View {
         let fresh = page == .todos && TodoWorkspace.shared.opening(inFront: todosInFront)
         // The Tab Bar layout keeps Health inside More, where its card opens it (#24916, `HealthPlacePage`): a route to
         // it from anywhere else (the drawer in the other layouts, `-openShellPage health`, a deep link) lands there too.
-        if let shell, shell.tabBar, page == .health, healthShellPage != nil {
+        if let shell, shell.tabBar, page == .health, model.showsHealthDestination {
             shell.openInMore(.health)
             if shell.drawer.isOut { shell.drawer.close() }
             return
@@ -1109,14 +1109,15 @@ struct AssistantView: View {
                                                   failed: failed,
                                                   resend: { resend(spaceFailure(Session.healthSpace)) },
                                                   delete: { deleteFailed(spaceFailure(Session.healthSpace)) }))
+        } else {
+            HealthConversationHistory()
         }
     }
 
-    /// Health from the sidebar or the shell opens its home, with the space's conversations listed (#13273); nothing
-    /// while the health module is off.
+    /// A disabled module can only show the hub's existing conversations.
     private func enterHealth() {
         backToRoot()
-        guard healthShellPage != nil else { return }
+        guard model.showsHealthDestination else { return }
         present(.health)
     }
 
@@ -1349,6 +1350,7 @@ struct AssistantView: View {
         guard let api = model.api else { return }
         // One start at a time on Persona's page (#31254 review B1): a call's start under way holds it, and the two would
         // both open the main conversation on the main page before there is one. Health's and a space's never do.
+        guard space != Session.healthSpace || model.loadsHealth else { return }
         guard model.assistantStarts.mayStart(space: space, group: api.group) else { return }
         let makesMain = space == nil && model.assistantConfig != nil && model.assistantMain == nil
         var choice = resending?.choice ?? startChoice(space: space, api: api, includeEffort: resending == nil, main: makesMain)
@@ -1939,8 +1941,26 @@ struct StarterComposer: View {
     #endif
     /// The @ list's hardware keys, and the @word it was put away for (Escape, a swipe down; `MentionMenuKeys`).
     @State private var mentionKeys = MentionMenuKeys()
+    /// Escape dismissed the open "/" list while keeping focus in the box.
+    @State private var slashDismissed = false
+    /// The skills a conversation started here can use, for the "/" list (#6171), read while it is up.
+    @State private var skillPicks = SkillPicks()
     @State private var selection: TextSelection?
-    @FocusState private var focused: Bool
+    @FocusState private var fieldFocused: Bool
+    #if os(iOS)
+    @State private var shellFocused = false
+    private var focused: Bool {
+        get { shell != nil ? shellFocused : fieldFocused }
+        nonmutating set {
+            if shell != nil { shellFocused = newValue } else { fieldFocused = newValue }
+        }
+    }
+    #else
+    private var focused: Bool {
+        get { fieldFocused }
+        nonmutating set { fieldFocused = newValue }
+    }
+    #endif
     @Environment(\.scenePhase) private var phase
     /// What it holds for the next message, kept by the app for the new conversation as a chat's draft is (#2626): the
     /// composer is built again with the whole tree when iOS snapshots the app in another width on its way to the
@@ -2061,7 +2081,7 @@ struct StarterComposer: View {
 
     #if os(iOS)
     private var composerPlacement: UIPlacementProjection? {
-        model.link(machine.group)?.uiPlacementProjection(in: ComposerActionPlacement.region.id)
+        model.link(machine.group)?.composerShellPlacements.composer
     }
 
     /// The attachment menu on iPhone (touch and hold) and on iPad (tap).
@@ -2070,7 +2090,7 @@ struct StarterComposer: View {
                                                 scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
                                                 modules: Modules.registry.composerActions, open: { moduleSheet = $0 }, placement: composerPlacement, mention: reference,
                                                 context: { contextPick = $0 })
-        if let prompts = AttachMenuSection.prompts(declarations.prompts, fill: { prompt in
+        if let prompts = AttachMenuSection.prompts(declarations.prompts, placement: composerPlacement, fill: { prompt in
             text = ExtensionTextContributions.filling(prompt)
             selection = TextSelection(insertionPoint: text.endIndex)
             focused = true
@@ -2084,7 +2104,7 @@ struct StarterComposer: View {
     /// The iPhone's tap on + in the shell's composer; nil on the iPad (its + is the menu) and for the input line.
     private var attachOpener: ((CGRect) -> Void)? {
         #if os(iOS)
-        shell == nil ? nil : attachPanel.opener(focused: $focused)
+        shell == nil ? nil : attachPanel.opener(focused: Binding(get: { focused }, set: { focused = $0 }))
         #else
         nil
         #endif
@@ -2133,9 +2153,51 @@ struct StarterComposer: View {
         mentionToken.flatMap { mentionKeys.shows($0) ? $0 : nil }
     }
 
-    /// The field's ↑ ↓ Return and Escape while the @ list is up.
+    /// The field's ↑ ↓ Return and Escape while the @ list is up, or Escape while the "/" list is up.
     private var mentionListKeys: ComposerListKeys? {
         mentionShown.map { ComposerListKeys(keys: mentionKeys, token: $0) }
+    }
+
+    /// The "/" list: the cleared main conversation's `/clear` (#5100), the saved prompts, then the skills a conversation
+    /// started here can use, for "/" alone too (#6171). Nothing here runs unless the draft starts with "/"; while the
+    /// keyboard still composes (Pinyin's letters) the list follows the confirmed word.
+    private var slashList: SlashList {
+        guard focused, !slashDismissed, text.first == "/" else { return .closed }
+        let draft = TypedText.confirmedFocused ?? text
+        guard let query = SlashMenuRow.query(draft) else { return .closed }
+        let base = SlashMenuRow.matching(draft, in: (offersClear ? [SlashMenuRow.clear] : []) + savedPromptRows)
+        let skills = skillSource != nil ? SlashList.Skills(phase: skillPicks.phase, matching: skillPicks.ranked(query), bare: true) : nil
+        return SlashList.make(base: base, query: query, skills: skills)
+    }
+
+    /// The catalog to read while the "/" list is up: once each time it opens, never per keystroke.
+    private var slashSkillRequest: SkillSource? {
+        guard focused, !slashDismissed, text.first == "/" else { return nil }
+        return skillSource
+    }
+
+    /// A "/" row picked: `/clear` does nothing here (the box empties), a saved prompt's text goes in the box, a skill
+    /// over it (#6171).
+    private func pickSlash(_ row: SlashMenuRow) {
+        if let skill = row.skill {
+            if let updated = ContextRef.addingMention(.skill(skill), to: quotes) { quotes = updated }
+            text = ""
+        } else if row.savedID != nil {
+            text = row.text
+            // A saved prompt that is itself one "/word" would open the list on it again.
+            if SlashMenuRow.query(text) != nil { slashDismissed = true }
+        } else {
+            text = ""
+        }
+        selection = TextSelection(insertionPoint: text.endIndex)
+    }
+
+    private var activeListKeys: ComposerListKeys? {
+        if let mentionListKeys { return mentionListKeys }
+        guard !slashList.isEmpty else { return nil }
+        return ComposerListKeys(dismissID: "slash") {
+            withAnimation(Theme.Motion.standard) { slashDismissed = true }
+        }
     }
 
     /// A new conversation has no files or folder yet: Persona's workspaces, the other sessions, and what a typed
@@ -2149,7 +2211,32 @@ struct StarterComposer: View {
         return MentionSource(machine: machine, workspaces: filter == nil && offersWorkspaceMentions,
                              roles: filter == nil && offersRoleMentions, rolesOnly: shell == nil,
                              directions: filter == nil && shell != nil && offersWorkspaceMentions ? .init(manager: starterManager) : nil,
-                             filter: filter)
+                             filter: filter, skills: filter == nil && shell != nil ? skillSource : nil)
+    }
+
+    /// Where a new conversation's skills come from (#6171): the assistant's computer on the launcher picked here (none:
+    /// the one the hub would start with), as `GET /api/v1/assistant/skills` resolves them for a start. Persona's own new
+    /// conversation on the iPhone and iPad; Health's and a space's start elsewhere and list none.
+    private var skillSource: SkillSource? {
+        #if os(iOS)
+        guard !defaultManager, shell != nil else { return nil }
+        return SkillSource(route: .assistant(machine: machine, session: nil, launcher: shell?.launcher), manager: starterManager)
+        #else
+        return nil
+        #endif
+    }
+
+    /// The current assistant's saved prompts (#9436) for the "/" list, as a conversation of its lists them.
+    private var savedPromptRows: [SlashMenuRow] {
+        #if os(iOS)
+        guard skillSource != nil else { return [] }
+        let store = SavedPromptStore.shared
+        if store.placementManager != nil, store.placementManager != model.promptPlacementManager { return [] }
+        let projection = store.placements.projection
+        return store.prompts.filter { SavedPromptPlacement.visibility($0.id, in: projection) != .hidden }.map(SlashMenuRow.saved)
+        #else
+        return []
+        #endif
     }
 
     private var offersRoleMentions: Bool {
@@ -2200,6 +2287,9 @@ struct StarterComposer: View {
     /// takes one (the voice module's `offersStarterCall`), and nothing holds the page (`offersCall`). Its tap shows
     /// "Calling…" at once; the keyboard goes down.
     private var voiceEntry: (() -> Void)? {
+        #if os(iOS)
+        guard ComposerActionPlacement.voiceCall.shows(in: composerPlacement) || PersonaCalls.shared.ownerInProgress else { return nil }
+        #endif
         guard let call, let voice = model.voice,
               Self.offersCall(call: true, disabled: disabled, gated: gate != nil, hubTakesCall: voice.offersStarterCall(group: call.group))
         else { return nil }
@@ -2238,19 +2328,27 @@ struct StarterComposer: View {
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if offersClear {
-                let rows = SlashMenuRow.matching(text, in: [.clear])
-                if !rows.isEmpty {
-                    SlashMenu(rows: rows) { _ in text = "" }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+            let slash = slashList
+            if !slash.isEmpty {
+                SlashMenu(rows: slash.rows, status: slash.status, dismiss: { withAnimation(Theme.Motion.standard) { slashDismissed = true } }) {
+                    pickSlash($0)
                 }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if shell != nil, let call, let dialing = model.voice?.starterDialing(page: call.page) {
                 // The iPad's call from here: "Calling…" in the composer's place while the conversation opens.
                 dialing
                     .transition(.opacity)
             } else if let shell {
-                ShellComposerBar(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)"), text: textBinding, selection: $selection, focused: $focused,
+                ShellComposerBar(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)"),
+                                 showsFieldHoldPrompt: placeholder == nil, text: textBinding, selection: $selection,
+                                 focused: {
+                                     #if os(iOS)
+                                     $shellFocused
+                                     #else
+                                     $fieldFocused
+                                     #endif
+                                 }(),
                                  canSend: canSend, hasAttachments: !images.isEmpty || !videos.items.isEmpty || !files.items.isEmpty || !quotes.isEmpty,
                                  voice: voiceEntry, voiceLabel: call.flatMap { model.voice?.starterIconLabel(group: $0.group) }, sendPaused: disabled,
                                  modesTitle: StarterModesMenu.title(modes: shell, launchers: starterModels.launchers, mainDefault: starterModels.mainDefault, model: model),
@@ -2289,7 +2387,7 @@ struct StarterComposer: View {
                 #if os(iOS)
                 .environment(\.composerPlacement, composerPlacement)
                 #endif
-                .environment(\.composerListKeys, mentionListKeys)
+                .environment(\.composerListKeys, activeListKeys)
                 .task(id: effortSource) {
                     if await starterModels.load(machine, launcher: shell.launcher, model: shell.launcherModel, fallback: model.launcherSetting(shell),
                                                 manager: starterManager, revision: model.assistantLauncherRequestRevision) {
@@ -2299,7 +2397,7 @@ struct StarterComposer: View {
                     await starterModels.loadLists(machine, manager: starterManager, revision: model.assistantLauncherRequestRevision)
                 }
             } else {
-                ComposerRow(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $focused, canSend: canSend,
+                ComposerRow(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)…"), text: textBinding, selection: $selection, focused: $fieldFocused, canSend: canSend,
                             send: submit, gate: gate, pasteImage: { add($0) }) {
                     attachments
                 }
@@ -2315,7 +2413,7 @@ struct StarterComposer: View {
         .onChange(of: mentionToken != nil) { _, open in
             if !open { mentionFilter = nil }
         }
-        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: $focused)
+        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: Binding(get: { focused }, set: { focused = $0 }))
         // The Photos library warmed off the main thread, as a conversation's composer does (#4250).
         .task { if attachOpener != nil { AttachLibrary.prewarm() } }
         .modifier(ComposerCaptureSheets(camera: $showCamera, module: $moduleSheet, scan: $showScan, pages: { addScan($0) }) { add($0) })
@@ -2340,11 +2438,31 @@ struct StarterComposer: View {
                 picks = []
             }
         }
+        .animation(Theme.Motion.standard, value: slashList.isEmpty)
         .animation(Theme.Motion.standard, value: mentionShown == nil)
+        // The skills, read each time the "/" list opens (#6171); an answer after it closed changes nothing.
+        .task(id: slashSkillRequest) {
+            guard let request = slashSkillRequest else { return }
+            await skillPicks.load(request, api: model.api(request.group), cache: model.link(request.group)?.skillCatalogs)
+        }
+        // Skills picked for one launcher are another's no longer (the hub would refuse them on send): another launcher
+        // takes them off, and says so.
+        .onChange(of: shell?.launcher) { _, _ in
+            guard quotes.contains(where: { $0.kind == ContextRef.skillKind }) else { return }
+            withAnimation(Theme.Motion.state) { quotes.removeAll { $0.kind == ContextRef.skillKind } }
+            model.toast = Toast(String(localized: "Switched models, so the picked skills were removed",
+                                       comment: "New conversation: another model was picked, and the skills picked for the old one came off the message"))
+        }
         .onChange(of: mentionToken?.start) { _, start in
             if !TypedText.composingFocused { mentionKeys.follow(start) } // marked text keeps a list put away, away
         }
-        .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
+        .onChange(of: text.hasPrefix("/")) { _, hasSlash in
+            if !hasSlash, slashDismissed { slashDismissed = false }
+        }
+        .onChange(of: focused) { _, isFocused in
+            if !isFocused, slashDismissed { slashDismissed = false }
+        }
+        .preference(key: MentionMenuOpen.self, value: mentionShown != nil || !slashList.isEmpty)
         // The phone icon's side: the hub asked about voice while the page is in front, and why a call from here did not
         // start (docs/assistant/voice.md 6.14).
         .background { if let call { model.voice?.starterSupport(call, active: phase == .active) } }
@@ -2353,6 +2471,13 @@ struct StarterComposer: View {
             guard shell != nil, let draft = UserDefaults.standard.string(forKey: "openMentionMenu") else { return }
             try? await Task.sleep(for: .seconds(4))
             text = draft.hasPrefix("@") ? draft : "@"
+            selection = .cursor(utf16: text.utf16.count, in: text)
+            focused = true
+        }
+        .task { // `-openSlashMenu YES`: "/" with the keyboard up and its list open (#6171, screenshots); `/re`: that draft
+            guard shell != nil, let draft = UserDefaults.standard.string(forKey: "openSlashMenu") else { return }
+            try? await Task.sleep(for: .seconds(4))
+            text = draft.hasPrefix("/") ? draft : "/"
             selection = .cursor(utf16: text.utf16.count, in: text)
             focused = true
         }
@@ -2513,7 +2638,7 @@ struct BeautifulStarterComposer: View {
             upload(urls)
         }
         #if os(iOS)
-        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: $focused)
+        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: Binding(get: { focused }, set: { focused = $0 }))
         #endif
         .onChange(of: picks) { _, items in
             Task {
@@ -2537,6 +2662,10 @@ struct BeautifulStarterComposer: View {
 private extension View {
     /// A widget may open the app before the field can become first responder. Keep the request through a tree swap.
     func starterComposerKeyboard(_ model: AppModel, request: UUID?, focused: FocusState<Bool>.Binding) -> some View {
+        starterComposerKeyboard(model, request: request, focused: Binding(get: { focused.wrappedValue }, set: { focused.wrappedValue = $0 }))
+    }
+
+    func starterComposerKeyboard(_ model: AppModel, request: UUID?, focused: Binding<Bool>) -> some View {
         tabActiveTask(id: request) {
             guard let request, model.assistantCurrent == nil, model.starterComposerFocus == request else { return }
             for _ in 0..<10 {
@@ -2813,6 +2942,16 @@ struct StarterModesMenu: View, Equatable {
                     }
                     ForEach(starter.launchers) { l in
                         launcherMenu(l, current: current)
+                    }
+                }
+            }
+            if !starter.unavailable.isEmpty {
+                // What cannot run here, with the hub's reason, as the running chat's model sheet lists them: a menu draws a
+                // row that is not a control gray and unselectable, and reads only its first Text, so one carries both lines.
+                Section(String(localized: "Unavailable here")) {
+                    ForEach(starter.unavailable) { item in
+                        Label { Text(verbatim: "\(item.title)\n\(item.reason)") } icon: { ThemedIcon(Theme.Icon.locked) }
+                            .accessibilityIdentifier("starterModel.unavailable.\(item.name)")
                     }
                 }
             }

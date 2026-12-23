@@ -8,7 +8,22 @@ import { addFiles, MAX_FILES } from "../../lib/composer-files";
 import { setCommentImages, type CommentImagePicker, type DraftImage } from "../../lib/drafts";
 import { composerEntryDrop, parseEntry } from "../../lib/entry-drag";
 import { uuid } from "../../lib/format";
+import {
+  canMarkUp,
+  cancelPreparingComposerImage,
+  finishPreparingComposerImage,
+  fromDraftImage,
+  getComposerImages,
+  preparingComposerImageKey,
+  setComposerImages,
+  stageOnAdd,
+  startPreparingComposerImage,
+  withMarkedUp,
+  type SlicedImage,
+} from "../../lib/composer-images";
+import type { EditState } from "../../lib/image-edit";
 import { MAX_PICTURE_SOURCE, type ImageLimits } from "../../lib/image-limits";
+import { fittingPrefix, type SliceRoom } from "../../lib/image-slices";
 import { enterSends, hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
 import { useComposition } from "../../lib/ime";
 import { editorText, type InlineDocument, type InlineSelection } from "../../lib/inline-mentions";
@@ -32,6 +47,21 @@ export async function fitDraftImage(
   const { fitPicture } = await (scale ?? import("../../lib/image-scale"));
   const fit = await fitPicture(file, limits);
   return fit && { ...fit, name: file.name || "image.png" };
+}
+
+/** fitDraftImage for the chat's composer, given the room its message has left: a long picture comes back as its slices
+ *  (lib/image-slices.ts, #35106), or as the overflow when not even its first slice fits. */
+export async function fitComposerImage(
+  file: File,
+  limits: ImageLimits,
+  room: SliceRoom,
+  scale?: Promise<typeof import("../../lib/image-scale")>,
+): Promise<(SlicedImage | { overflow: ImageOverflow; sliceTotal: number }) | null> {
+  if (file.size > MAX_PICTURE_SOURCE) return null;
+  const { fitPicture } = await (scale ?? import("../../lib/image-scale"));
+  const fit = await fitPicture(file, limits, undefined, room);
+  if (!fit || "overflow" in fit) return fit;
+  return { ...fit, name: file.name || "image.png" };
 }
 
 export async function readImage(file: File, limits: ImageLimits, scale?: Promise<typeof import("../../lib/image-scale")>) {
@@ -92,21 +122,37 @@ export interface PickedEntry {
 export async function addPickedFiles(picked: readonly (File | PickedEntry)[], target: ImageTarget, {
   current,
   roomForImage,
-  startPreparing,
+  startPreparing = (file, key = target.draftKey) => startPreparingComposerImage(key, file),
   attachPreparing,
-  cancelPreparing,
-  preparingKey,
+  onAttached,
+  cancelPreparing = cancelPreparingComposerImage,
+  preparingKey = preparingComposerImageKey,
+  resolveKey,
   imageScale,
+  sliceRoom,
 }: {
   current: () => boolean;
   roomForImage: (size: number, excludePreparing?: number, key?: string) => "ok" | ImageOverflow;
-  startPreparing: (file: File) => { id: string } | null;
-  attachPreparing: (id: string, image: DraftImage, original: File) => boolean;
-  cancelPreparing: (id: string) => void;
-  preparingKey: (id: string) => string | undefined;
+  startPreparing?: (file: File, key?: string) => { id: string } | null;
+  attachPreparing?: (id: string, image: SlicedImage, original: File) => boolean;
+  onAttached?: (targetKey: string | undefined, stageId: string | undefined) => void;
+  cancelPreparing?: (id: string) => void;
+  preparingKey?: (id: string) => string | undefined;
+  resolveKey?: () => string;
   imageScale?: Promise<typeof import("../../lib/image-scale")>;
+  /** The room a message has left, as roomForImage counts it: given, a long picture is cut into slices (#35106). */
+  sliceRoom?: (excludePreparing: number, key: string) => SliceRoom;
 }) {
+  const finishAttach = attachPreparing ?? ((id: string, image: SlicedImage, original: File) => {
+    const targetKey = preparingComposerImageKey(id);
+    const ready = finishPreparingComposerImage(id, image, original);
+    if (!ready) return false;
+    onAttached?.(targetKey, stageOnAdd(ready));
+    return true;
+  });
   const { draftKey, machineId, uploadDest, limits } = target;
+  let activeKey = draftKey;
+  const currentTargetKey = () => resolveKey?.() ?? activeKey;
   const entries = picked.map((entry) => (entry instanceof File ? { file: entry } : entry));
   const spills = new Map<string, Record<ImageOverflow, File[]>>();
   const others = new Map<string, File[]>();
@@ -137,28 +183,33 @@ export async function addPickedFiles(picked: readonly (File | PickedEntry)[], ta
       return;
     }
     if (!activePreparingId) {
+      const targetKey = currentTargetKey();
       if (!file.type.startsWith("image/")) {
-        if (machineId) pushOther(draftKey, file);
+        if (machineId) pushOther(targetKey, file);
         else toast(t("chat-composeroverlays.images_only"), "error");
         continue;
       }
       if (file.size > MAX_PICTURE_SOURCE) {
-        if (machineId) pushOther(draftKey, file);
+        if (machineId) pushOther(targetKey, file);
         else showImageAttachmentError(file);
         continue;
       }
-      if (roomForImage(0) === "count") {
-        pushSpill(draftKey, "count", file);
+      if (roomForImage(0, 0, targetKey) === "count") {
+        pushSpill(targetKey, "count", file);
         continue;
       }
       // A slot freed mid-batch (for example after cancelling a preparing tile): track this image too so Send stays gated.
-      activePreparingId = startPreparing(file)?.id;
+      activePreparingId = startPreparing(file, targetKey)?.id;
       if (!activePreparingId) continue;
     }
-    if (!preparingKey(activePreparingId)) continue;
-    let image: DraftImage | null = null;
+    const beforeKey = preparingKey(activePreparingId);
+    if (!beforeKey) continue;
+    activeKey = beforeKey;
+    let image: SlicedImage | { overflow: ImageOverflow; sliceTotal: number } | null = null;
     try {
-      image = await fitDraftImage(file, limits(), imageScale);
+      image = sliceRoom
+        ? await fitComposerImage(file, limits(), sliceRoom(1, beforeKey), imageScale)
+        : await fitDraftImage(file, limits(), imageScale);
     } catch {
       image = null;
     }
@@ -169,15 +220,38 @@ export async function addPickedFiles(picked: readonly (File | PickedEntry)[], ta
       return;
     }
     if (!key) continue;
+    activeKey = key;
     if (!image) {
       cancelPreparing(activePreparingId);
       if (machineId) pushOther(key, file);
       else showImageAttachmentError(file);
       continue;
     }
+    if ("overflow" in image) {
+      // not even the first slice of a long picture fits: it goes as a picture past the limits does
+      cancelPreparing(activePreparingId);
+      pushSpill(key, image.overflow, file);
+      continue;
+    }
+    if (image.slices && sliceRoom) {
+      // the room was taken before the slices were made; a picture added meanwhile can leave less of it
+      const left = sliceRoom(1, key);
+      const kept = fittingPrefix(image.slices.map((slice) => slice.data.length), left);
+      if (!kept) {
+        cancelPreparing(activePreparingId);
+        pushSpill(key, left.count < 1 ? "count" : "bytes", file);
+        continue;
+      }
+      const slices = image.slices.slice(0, kept);
+      const total = image.sliceTotal ?? slices.length;
+      if (finishAttach(activePreparingId, { ...image, ...slices[0], slices }, file) && kept < total) {
+        toast(t("chat-composeroverlays.long_image_partial", { count: kept, total }));
+      }
+      continue;
+    }
     const room = roomForImage(image.data.length, 1, key);
     if (room === "ok") {
-      attachPreparing(activePreparingId, image, file);
+      finishAttach(activePreparingId, image, file);
     } else {
       cancelPreparing(activePreparingId);
       pushSpill(key, room, file);
@@ -210,29 +284,29 @@ export function resolveEntryDrop(raw: string, target: { mid?: string; cwd?: stri
   else onPaste(drop.text.slice(1, -1));
 }
 
-export async function runCommentImagePicker({
-  target,
-  files,
-  signal,
-  draftKey,
-  limits,
-  roomForImage,
-  imageRoomError,
-  commentReads,
-  releaseLoader,
-  current,
-}: {
-  target: Parameters<CommentImagePicker>[0];
-  files: File[];
-  signal: AbortSignal;
-  draftKey: string;
-  limits: () => ImageLimits;
-  roomForImage: (size: number) => "ok" | "count" | "bytes";
-  imageRoomError: (why: "count" | "bytes") => void;
-  commentReads: Set<object>;
-  releaseLoader: () => void;
-  current: (id: string | undefined) => boolean;
-}) {
+export const pickComposerFiles = (
+  picked: readonly (File | PickedEntry)[],
+  target: ImageTarget,
+  current: () => boolean,
+  roomForImage: (size: number, excludePreparing?: number, key?: string) => "ok" | ImageOverflow,
+  onAttached: (targetKey: string | undefined, stageId: string | undefined) => void,
+  resolveKey: () => string,
+  imageScale: Promise<typeof import("../../lib/image-scale")> | undefined,
+  sliceRoom: (excludePreparing: number, key: string) => SliceRoom,
+) => addPickedFiles(picked, target, { current, roomForImage, onAttached, resolveKey, imageScale, sliceRoom });
+
+export async function runCommentImagePicker(
+  target: Parameters<CommentImagePicker>[0],
+  files: File[],
+  signal: AbortSignal,
+  draftKey: string,
+  limits: () => ImageLimits,
+  roomForImage: (size: number) => "ok" | "count" | "bytes",
+  commentReads: Set<object>,
+  releaseLoader: () => void,
+  current: (id: string | undefined) => boolean,
+) {
+  const imageRoomError = (why: "count" | "bytes") => showImageRoomError(why, limits());
   releaseLoader();
   let id = typeof target === "string" ? target : undefined;
   for (const file of files) {
@@ -294,7 +368,31 @@ type PasteProps = {
   onRemove: (id: string) => void;
   onExpand: (id: string, text: string) => void;
 };
-type ImageStageOverlayProps = { imageStage: ComposerImageStageProps };
+export function updateMarkedUpAttachment(
+  draftKey: string,
+  canWrite: () => boolean,
+  id: string,
+  img: DraftImage,
+  state: EditState,
+) {
+  if (!canWrite()) return;
+  const images = getComposerImages(draftKey);
+  const old = images.find((a) => a.id === id);
+  // a long picture is never marked up: the edit would send it whole, without its slices (#35218)
+  if (!old || !canMarkUp(old)) return;
+  // the picture as it came stays the source (the first edit's tile URL, kept); the earlier result goes
+  const source = old.edited?.source ?? old.url;
+  const updated = fromDraftImage(img, old.id, { source, ...state }, old.original);
+  setComposerImages(draftKey, withMarkedUp(images, id, updated));
+}
+
+type ImageStageOverlayProps = {
+  imageStage: Omit<ComposerImageStageProps, "onUpdateAttachment"> & {
+    onUpdateAttachment?: ComposerImageStageProps["onUpdateAttachment"];
+    draftKey?: string;
+    canWriteDraft?: () => boolean;
+  };
+};
 type ConfirmOverlayProps = {
   confirm: {
     word: string;
@@ -304,10 +402,20 @@ type ConfirmOverlayProps = {
   onClose: () => void;
 };
 
+function imageStageProps(stage: ImageStageOverlayProps["imageStage"]): ComposerImageStageProps {
+  const { draftKey, canWriteDraft, onUpdateAttachment, ...rest } = stage;
+  return {
+    ...rest,
+    onUpdateAttachment:
+      onUpdateAttachment ??
+      ((id, img, state) => draftKey && canWriteDraft && updateMarkedUpAttachment(draftKey, canWriteDraft, id, img, state)),
+  };
+}
+
 /** Conditional composer extras share one chunk and one first-screen loader. */
 export function ComposerOverlay(props: ExpandedProps | SuggestionProps | PasteProps | ImageStageOverlayProps | ConfirmOverlayProps | { dropHint: true }) {
   if ("dropHint" in props) return <DropHint />;
-  if ("imageStage" in props) return <ComposerImageStage {...props.imageStage} />;
+  if ("imageStage" in props) return <ComposerImageStage {...imageStageProps(props.imageStage)} />;
   if ("confirm" in props) return <ConfirmDialog {...props} />;
   if ("pastedBlocks" in props) return <PastedBlocks {...props} />;
   return "value" in props ? <ExpandedComposer {...props} /> : <SuggestionPill {...props} />;

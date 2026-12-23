@@ -4,6 +4,28 @@
   "web": {
     "scopes": ["web:regular", "web:compact"],
     "slots": ["in-composer", "bottom-bar"],
+    "composer_slots": {
+      "capability": "ui_placements_composer_slots_v1",
+      "query": "composer_slots=1",
+      "slots": ["in-composer-left", "in-composer-right", "bottom-bar"],
+      "defaults": [
+        {"region_id": "core/composer.actions", "id": "core/composer.open-attachments", "slot": "in-composer-left"},
+        {"region_id": "core/composer.actions", "id": "core/composer.model", "slot": "in-composer-right"},
+        {"region_id": "core/composer.actions", "id": "module/voice/dictation", "slot": "in-composer-right"},
+        {"region_id": "core/composer.actions", "id": "core/composer.context-meter", "slot": "bottom-bar"},
+        {"region_id": "core/composer.actions", "id": "core/composer.attach-local", "slot": "in-composer-right"},
+        {"region_id": "core/composer.actions", "id": "core/composer.attach-plan", "slot": "in-composer-right"},
+        {"region_id": "core/composer.actions", "id": "core/composer.reference-file", "slot": "in-composer-right"},
+        {"region_id": "core/composer.actions", "id": "core/composer.reference-session", "slot": "in-composer-right"},
+        {"region_id": "core/composer.actions", "id": "core/composer.reference-skill", "slot": "in-composer-right"},
+        {"region_id": "core/composer.actions", "id": "core/composer.permission-mode", "slot": "in-composer-left"},
+        {"region_id": "core/composer.actions", "id": "core/composer.follow-up-mode", "slot": "in-composer-right"},
+        {"region_id": "core/composer.actions", "id": "core/composer.status-source", "slot": "bottom-bar"},
+        {"region_id": "core/composer.actions", "id": "core/composer.status-workspace", "slot": "bottom-bar"},
+        {"region_id": "core/composer.actions", "id": "core/composer.status-quota", "slot": "bottom-bar"},
+        {"region_id": "core/composer.trailing-actions", "id": "module/voice/call", "slot": "in-composer-right"}
+      ]
+    },
     "choices": [
       {"id": "core/composer.context-meter", "slot": "bottom-bar", "variants": ["bar", "ring", "percent"]},
       {"id": "core/composer.model", "slot": "in-composer", "variants": ["full", "compact"]},
@@ -27,6 +49,7 @@
       {"region_id": "core/navigation.sidebar-footer", "id": "core/navigation.sidebar-spaces", "variants": ["icon-label", "icon", "icon-badge"], "visibilities": ["pinned", "hidden"]},
       {"region_id": "core/navigation.sidebar-footer", "id": "core/navigation.sidebar-usage", "variants": ["summary", "compact", "icon"], "visibilities": ["pinned", "hidden"]}
     ],
+    "hidden": ["core/composer.follow-up-mode"],
     "overflow": ["core/composer.attach-local", "core/composer.attach-plan", "core/composer.reference-file", "core/composer.reference-session", "core/composer.reference-skill"]
   },
   "model": {"id": "core/composer.model", "binding": {"hosts": ["web", "android", "harmony", "ios"]}, "visibility": "pinned"},
@@ -43,7 +66,7 @@
       "baseline": [],
       "before": [],
       "after": ["core/composer.context-meter"],
-      "inComposer": ["core/composer.open-attachments", "core/composer.model", "module/voice/dictation", "core/composer.permission-mode"],
+      "inComposer": ["core/composer.open-attachments", "core/composer.model", "module/voice/dictation", "core/composer.permission-mode", "core/composer.follow-up-mode"],
       "bottomBar": ["core/composer.status-workspace", "core/composer.context-meter", "core/composer.status-source", "core/composer.status-quota"]
     },
     {
@@ -57,7 +80,7 @@
       ],
       "before": ["core/composer.permission-mode", "core/composer.context-meter", "core/composer.model"],
       "after": ["core/composer.permission-mode", "core/composer.context-meter", "core/composer.model"],
-      "inComposer": ["core/composer.open-attachments", "core/composer.permission-mode", "module/voice/dictation", "core/composer.model"],
+      "inComposer": ["core/composer.open-attachments", "core/composer.permission-mode", "module/voice/dictation", "core/composer.model", "core/composer.follow-up-mode"],
       "bottomBar": ["core/composer.status-workspace", "core/composer.context-meter", "core/composer.status-source", "core/composer.status-quota"]
     },
     {
@@ -71,7 +94,7 @@
       ],
       "before": ["core/composer.status-quota", "core/composer.status-source", "core/composer.status-workspace"],
       "after": ["core/composer.status-quota", "core/composer.status-source", "core/composer.status-workspace", "core/composer.context-meter"],
-      "inComposer": ["core/composer.open-attachments", "core/composer.model", "module/voice/dictation", "core/composer.permission-mode"],
+      "inComposer": ["core/composer.open-attachments", "core/composer.model", "module/voice/dictation", "core/composer.permission-mode", "core/composer.follow-up-mode"],
       "bottomBar": ["core/composer.status-quota", "core/composer.status-source", "core/composer.status-workspace", "core/composer.context-meter"]
     },
     {
@@ -90,7 +113,7 @@
       ],
       "before": ["core/composer.status-quota", "core/composer.status-source", "core/composer.status-workspace", "core/composer.permission-mode", "core/composer.context-meter", "core/composer.model"],
       "after": ["core/composer.status-quota", "core/composer.status-source", "core/composer.status-workspace", "core/composer.permission-mode", "core/composer.context-meter", "core/composer.model"],
-      "inComposer": ["core/composer.open-attachments", "core/composer.permission-mode", "module/voice/dictation", "core/composer.model"],
+      "inComposer": ["core/composer.open-attachments", "core/composer.permission-mode", "module/voice/dictation", "core/composer.model", "core/composer.follow-up-mode"],
       "bottomBar": ["core/composer.status-quota", "core/composer.status-source", "core/composer.status-workspace", "core/composer.context-meter"]
     }
   ],

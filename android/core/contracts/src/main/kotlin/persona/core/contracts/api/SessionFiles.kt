@@ -9,6 +9,7 @@ import kotlinx.serialization.Serializable
 import persona.core.contracts.GitReview
 import persona.core.contracts.GitReviewTargetSpec
 import java.io.File
+import java.io.InputStream
 import java.io.OutputStream
 
 class InlineFileTooLarge : Exception()
@@ -46,8 +47,14 @@ const val FILE_ZIP_FEATURE = "file_zip"
 /** Hub hello capability announcing detailed `GET /api/v1/machines/{mid}/stat?detail=1` and symlink listing fields. */
 const val FILE_INFO_FEATURE = "file_info"
 
+/** Hub hello capability announcing directory file uploads (`POST /api/v1/machines/{mid}/files?dest=dir`). */
+const val UPLOAD_DIR_FEATURE = "upload_dir"
+
 /** Hub hello capability announcing remote Unix permission updates (`POST /api/v1/machines/{mid}/files/chmod`). */
 const val FILE_CHMOD_FEATURE = "file_chmod"
+
+/** Maximum directory upload size enforced by hub and node (`proto.MaxDirUploadBytes`, 2 GiB). */
+const val MAX_DIR_UPLOAD_BYTES = 2L shl 30
 
 /** Maximum Unix permission bitmask accepted by `files/chmod` (`0..0777`; setuid/setgid/sticky are rejected). */
 const val MAX_CHMOD_MODE = 0x1FF
@@ -185,6 +192,46 @@ interface SessionFiles {
      * hub refuses a diverged branch, local changes, no upstream or a failed sign-in, with its reason.
      */
     suspend fun pull(machineId: String, cwd: String): SessionGitPull = throw UnsupportedOperationException("pull")
+    /** Whether Git panel writes and branch PR operations work for [machineId] (its hub's `git_write` capability). */
+    fun writesGit(machineId: String): Boolean = false
+    /** `GET /api/v1/machines/{mid}/git/branches?cwd=`: local branches followed by remote-only branches, newest first. */
+    suspend fun branches(machineId: String, cwd: String): SessionGitBranches =
+        throw UnsupportedOperationException("branches")
+    /** `GET /api/v1/machines/{mid}/git/pr?cwd=`: the current branch's pull request, checks, and unresolved review threads. */
+    suspend fun pullRequest(machineId: String, cwd: String): SessionGitPullRequestAnswer =
+        throw UnsupportedOperationException("pullRequest")
+    /** `POST /api/v1/machines/{mid}/git/stage`: stages [paths] (`git add`) or unstages them (`git restore --staged`). */
+    suspend fun stage(machineId: String, cwd: String, paths: List<String>, unstage: Boolean = false): SessionGitWriteResult =
+        throw UnsupportedOperationException("stage")
+    /** `POST /api/v1/machines/{mid}/git/commit`: commits staged changes with [message] (hub waits up to 5 minutes). */
+    suspend fun commit(machineId: String, cwd: String, message: String): SessionGitWriteResult =
+        throw UnsupportedOperationException("commit")
+    /** `POST /api/v1/machines/{mid}/git/push`: pushes the current branch without forcing (hub waits up to 3 minutes). */
+    suspend fun push(machineId: String, cwd: String, setUpstream: Boolean = false): SessionGitWriteResult =
+        throw UnsupportedOperationException("push")
+    /** `POST /api/v1/machines/{mid}/git/switch`: switches to [branch] or creates it from [from] (empty = HEAD). */
+    suspend fun switchBranch(
+        machineId: String,
+        cwd: String,
+        branch: String,
+        create: Boolean = false,
+        from: String? = null,
+    ): SessionGitWriteResult = throw UnsupportedOperationException("switchBranch")
+    /** `POST /api/v1/machines/{mid}/git/stash`: lists, pushes, applies, pops, or drops stash entries. */
+    suspend fun stash(machineId: String, cwd: String, request: SessionGitStashRequest): SessionGitWriteResult =
+        throw UnsupportedOperationException("stash")
+    /** `POST /api/v1/machines/{mid}/git/pr`: opens a pull request for the current pushed branch (hub waits up to 2 minutes). */
+    suspend fun createPullRequest(
+        machineId: String,
+        cwd: String,
+        request: SessionGitPrCreateRequest,
+    ): SessionGitPullRequestAnswer = throw UnsupportedOperationException("createPullRequest")
+    /** `POST /api/v1/machines/{mid}/git/pr/merge`: merges a pull request or toggles auto-merge (hub waits up to 3 minutes). */
+    suspend fun mergePullRequest(
+        machineId: String,
+        cwd: String,
+        request: SessionGitPrMergeRequest,
+    ): SessionGitPullRequestAnswer = throw UnsupportedOperationException("mergePullRequest")
     /**
      * Whether [rename], [move], [trash] and [restore] work for [machineId] (its hub's `file_edit` feature). An unknown feature list
      * (an older hub's reply) offers them and lets the answer tell, as iOS `FolderEdits.available`.
@@ -258,6 +305,27 @@ interface SessionFiles {
         throw UnsupportedOperationException("fileOperation")
     /** Whether [makeFolder] works for [machineId] (its hub's `file_mkdir` capability). */
     fun createsFolders(machineId: String): Boolean = false
+    /** Whether [upload] into a browsed folder works for [machineId] (its hub's `upload_dir` capability). */
+    fun uploadsFiles(machineId: String): Boolean = false
+    /**
+     * `POST /api/v1/machines/{mid}/files?name=<name>&dest=dir&dir=<directory>[&cwd=<cwd>][&conflict=replace|keep]`
+     * (docs/protocol/protocol.md "Changing files"): streams [contentLength] bytes from [openInput] into [directory]
+     * without buffering the file in memory, reporting `(uploaded, total)` as chunks are written.
+     *
+     * Without [conflict], a taken destination name refuses with `409 exists` ([SessionFileExistsException]) before
+     * bytes are written; retry with [SessionMoveConflictPolicy.Replace] or [SessionMoveConflictPolicy.KeepBoth].
+     * Cancelling the calling coroutine cancels the HTTP call and aborts the partial file on the node.
+     */
+    suspend fun upload(
+        machineId: String,
+        cwd: String,
+        directory: String,
+        name: String,
+        contentLength: Long,
+        openInput: () -> InputStream,
+        conflict: SessionMoveConflictPolicy? = null,
+        onProgress: (uploaded: Long, total: Long) -> Unit = { _, _ -> },
+    ): SessionUploadedFile = throw UnsupportedOperationException("upload")
     /**
      * `POST …/files/mkdir` (docs/protocol/protocol.md "Changing files"): creates folder [name] inside [directory]
      * and returns its path. Throws [SessionFileExistsException] on `409 exists`.
@@ -402,6 +470,13 @@ data class SessionFileWriteOptions(
     val revision: String? = null,
     val sha256: String? = null,
     val force: Boolean = false,
+)
+
+/** Answer of `POST /api/v1/machines/{mid}/files?dest=dir` (`proto.UploadedFile`). */
+@Serializable data class SessionUploadedFile(
+    val path: String,
+    val name: String = "",
+    val size: Long = 0,
 )
 
 /** Answer of `POST /api/v1/machines/{mid}/files/write`: the file's new metadata for subsequent revision checks. */

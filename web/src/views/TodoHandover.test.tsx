@@ -46,11 +46,13 @@ vi.mock("../lib/handoff", async (orig) => ({
 const queueToSessionMock = vi.hoisted(() => vi.fn((..._a: unknown[]) => ({ id: "out-1", sent: Promise.resolve(true) })));
 const adoptConversationMock = vi.hoisted(() => vi.fn());
 const askPersonaOfMock = vi.hoisted(() => vi.fn(async (..._a: unknown[]) => ({ sent: Promise.resolve(true) })));
+vi.mock("../lib/ask-persona", () => ({
+  askPersonaOf: (...a: unknown[]) => askPersonaOfMock(...a),
+}));
 vi.mock("../lib/outbox", async (orig) => ({
   ...(await orig<typeof import("../lib/outbox")>()),
   queueToSession: (...a: unknown[]) => queueToSessionMock(...a),
   adoptConversation: (...a: unknown[]) => adoptConversationMock(...a),
-  askPersonaOf: (...a: unknown[]) => askPersonaOfMock(...a),
 }));
 
 const { getState, useStore, upsertSession, dropSession } = await import("../lib/store");
@@ -294,6 +296,7 @@ describe("交给 Agent 对话框开着时", () => {
 
   it("falls back when the selected computer disconnects and clears a vanished selection", async () => {
     seed({
+      loaded: true,
       machines: [{ id: "m1", name: "First", online: true }, { id: "m2", name: "Second", online: true }],
       sessions: { m1: [session("s1", "First")], m2: [session("s2", "Second", { machine_id: "m2" })] },
     });

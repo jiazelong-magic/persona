@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -113,11 +114,18 @@ func (s *extensionStore) PutExtensionPlan(_ context.Context, records []extension
 		}
 	}
 	for _, record := range records {
-		deleted := slices.Clone(record.DeleteSecrets)
-		record.ExpectedConfig, record.DeleteSecrets = nil, nil
+		key, deleted, sealed := record.StorageKey(), slices.Clone(record.DeleteSecrets), record.PutSecrets
+		// Like the database, keep the secrets apart from the row: a row read back has neither list.
+		record.ExpectedConfig, record.DeleteSecrets, record.PutSecrets = nil, nil, nil
 		s.rows[record.ID] = record
 		for _, name := range deleted {
-			delete(s.secrets[record.ID], name)
+			delete(s.secrets[key], name)
+		}
+		if len(sealed) > 0 {
+			if s.secrets[key] == nil {
+				s.secrets[key] = map[string]string{}
+			}
+			maps.Copy(s.secrets[key], sealed)
 		}
 	}
 	return nil
@@ -530,7 +538,7 @@ func TestExtensionsGetTheUserTimezone(t *testing.T) {
 		t.Fatalf("%d %v", code, out)
 	}
 	for _, zone := range []struct{ setting, want string }{
-		{"", time.Local.String()}, {"Invalid/Zone", time.Local.String()}, {"Asia/Shanghai", "Asia/Shanghai"},
+		{"", ""}, {"Invalid/Zone", ""}, {"Local", ""}, {"Asia/Shanghai", "Asia/Shanghai"},
 	} {
 		tz := zone.setting
 		h.opts.Timezone = func() string { return tz } // the assistant's settings, in this process

@@ -394,23 +394,14 @@ func TestLauncherHealthIgnoresRefusedStarts(t *testing.T) {
 		&rpc.Error{Code: "ultracode_unsupported", Message: "Claude Code 版本太旧"},
 		&rpc.Error{Code: "readonly_unsupported", Message: "This launcher cannot enforce read-only mode"},
 		&rpc.Error{Code: proto.CodeDirectoryUntypable, Message: "a directory name with a tab"},
+		&rpc.Error{Code: proto.CodeDirectoryMissing, Message: "missing directory"},
+		&rpc.Error{Code: proto.CodeDirectoryUnavailable, Message: "unavailable directory"},
 	} {
 		s.models().RecordStartFailure(ctx, "l4", "work", err)
 		if r, ok := s.models().LauncherHealth(ctx, "l4", "work"); ok {
 			t.Fatalf("%v counted against the launcher: %+v", err, r)
 		}
 	}
-	for _, err := range []error{
-		&rpc.Error{Message: "wait for claude session: context deadline exceeded"},
-		&rpc.Error{Code: "engine_missing", Message: "herdr is not running"},
-		&rpc.Error{Code: "runtime_away", Message: "runtime not connected"},
-		errors.New("session.start: context deadline exceeded"),
-	} {
-		if models.StartRefused(err) {
-			t.Fatalf("%v read as a refused request", err)
-		}
-	}
-
 	f.setFailStart(&rpc.Error{Message: "directory /home/me/nope does not exist"})
 	s.startPlanTask("plan_x", "conv1", 0, PlanTask{Title: "修 CI", Prompt: "修 CI", Machine: "l4", Cwd: "/home/me/nope", Launcher: "work", Permission: "bypassPermissions"}, false)
 	f.mu.Lock()
@@ -527,10 +518,10 @@ func TestMachinesListExcludesNotLoggedInFromFailingLaunchers(t *testing.T) {
 	if len(snaps) != 1 {
 		t.Fatalf("snaps = %d", len(snaps))
 	}
-	if len(snaps[0].summary.FailingLaunchers) != 0 {
-		t.Fatalf("FailingLaunchers included not_logged_in: %+v", snaps[0].summary.FailingLaunchers)
+	if len(snaps[0].Summary().FailingLaunchers) != 0 {
+		t.Fatalf("FailingLaunchers included not_logged_in: %+v", snaps[0].Summary().FailingLaunchers)
 	}
-	failed, _ := snaps[0].facts.FailingLaunchers().Value().([]models.LauncherHealth)
+	failed, _ := snaps[0].Facts().FailingLaunchers().Value().([]models.LauncherHealth)
 	if len(failed) != 0 {
 		t.Fatalf("facts.FailingLaunchers included not_logged_in: %+v", failed)
 	}

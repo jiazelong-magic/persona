@@ -2,22 +2,25 @@ package feed
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// fakeHost is the feed's Host in its tests: the platform's fake, and the spaces, to-dos, plans and kept feed a test
-// gives it. What it is not given it does not have: no space hidden, no to-do judged, no feed kept.
+// fakeHost is the feed's Host in its tests: the platform's fake, and the spaces, to-dos, plans, kept feed, pending
+// cards and cards' store a test gives it. What it is not given it does not have: no space hidden, no to-do judged, no
+// feed kept, no card pending, no store.
 type fakeHost struct {
 	*platformtest.FakeBase
 	hiddenSpaces  map[string]bool   // the spaces extensions may not see
 	hiddenTodos   map[string]bool   // the to-dos judged, true for hidden
+	titles        map[string]string // to-do → its title
 	openTodos     map[string]bool   // the to-dos in memory and not done
 	noted         map[string]string // conversation → its noted space
 	spaces        map[string]string // conversation → its space as ConversationSpace tells it
@@ -26,6 +29,10 @@ type fakeHost struct {
 	kept          []assistantwire.FeedItem
 	plans         map[string]keptPlan
 	shown         []string // the conversations Shown was asked for, in order
+	pending       []proto.Interaction
+	interactions  InteractionStore  // the cards' store; nil: the manager keeps none
+	fleetNames    map[string]string // an id → the id of the computer the fleet names by it
+	sessionReads  []string          // the machines whose sessions were read, in order
 }
 
 // keptPlan is a plan of the feed kept without a database: its last change and whether it is open.
@@ -48,6 +55,10 @@ func (h *fakeHost) ConversationSpace(_ context.Context, id string) (string, bool
 	return sp, ok
 }
 
+func (h *fakeHost) said(texts []string) [][]string {
+	return taskview.Said(texts, maps.All(h.titles))
+}
+
 func (h *fakeHost) EnsureTodosLoaded(context.Context) error { return nil }
 
 func (h *fakeHost) ExtensionHides(_ context.Context, space string) bool { return h.hiddenSpaces[space] }
@@ -56,8 +67,11 @@ func (h *fakeHost) ExtensionHidesConversation(_ context.Context, c proto.Session
 	return h.hiddenSpaces["category:"+c.SessionID]
 }
 
-func (h *fakeHost) ExtensionHidesInteraction(context.Context, db.InteractionRecord) bool {
-	return false
+func (h *fakeHost) InteractionStore(machine string) (InteractionStore, string) {
+	if id, ok := h.fleetNames[machine]; ok {
+		machine = id
+	}
+	return h.interactions, machine
 }
 
 func (h *fakeHost) IsAssistantRow(c proto.Session) bool { return h.assistantRows[c.SessionID] }
@@ -100,10 +114,15 @@ func (h *fakeHost) NotedSpaces(_ context.Context, ids []string) map[string]strin
 	return out
 }
 
-func (h *fakeHost) PendingInteractions() []proto.Interaction { return nil }
+func (h *fakeHost) PendingInteractions() []proto.Interaction { return h.pending }
 
 func (h *fakeHost) RoutineSessions(context.Context) (map[string]string, bool) {
 	return map[string]string{}, true
+}
+
+func (h *fakeHost) Sessions(ctx context.Context, machine string) ([]proto.Session, error) {
+	h.sessionReads = append(h.sessionReads, machine)
+	return h.FakeBase.Sessions(ctx, machine)
 }
 
 func (h *fakeHost) SessionTodos(map[[2]string]bool) map[[2]string][]string {

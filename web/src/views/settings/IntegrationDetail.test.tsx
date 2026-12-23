@@ -1525,8 +1525,9 @@ describe("manager-owned integration links", () => {
     const credToggle = host.querySelector<HTMLButtonElement>('[data-disclosure-row="feishu-credentials"] > button')!;
     await act(async () => credToggle.click());
     const credContent = host.querySelector('[data-disclosure-content="feishu-credentials"]')!;
+    // App ID, the token source, App Secret and the platform are all locked.
     expect([...credContent.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select")].map((field) => field.disabled))
-      .toEqual([true, true, true]);
+      .toEqual([true, true, true, true]);
     expect(button("settings-feishubot.verify_save").disabled).toBe(true);
     // Master enable switch lives in L1 Hero.
     const enable = host.querySelector<HTMLButtonElement>(`[data-integration-hero] [role="switch"][aria-label="${t("settings-feishubot.enable")}"]`)!;
@@ -2801,6 +2802,21 @@ describe("L1-L4 declarative detail shell (Phase 3 PR 1, #18077)", () => {
     await flush();
     expect(requests).toContainEqual(expect.objectContaining({ method: "PUT", url: expect.stringContaining("/-/enabled"), body: { enabled: false } }));
     expect(host.querySelector("[data-extension-disabled-notice]")?.textContent).toContain(t("settings-integrations.extension_disabled_notice"));
+  });
+
+  it("keeps voice setup needs visible without claiming a fieldless extension is ready", async () => {
+    currentExt = {
+      id: "talk", name: "Talk", kind: "voice", source: "installed", enabled: true,
+      status: "needs_setup", needs_setup: ["Realtime voice service"],
+    };
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "talk", manager: "assistant" }} />));
+    await flush();
+
+    const hero = host.querySelector("[data-integration-hero]")!;
+    expect(hero.textContent).not.toContain(t("settings-integrations.no_config_inline"));
+    expect(hero.querySelector("[data-extension-needs-setup]")?.textContent).toContain("Realtime voice service");
+    expect(hero.querySelector("[data-extension-needs-setup] button")).toBeNull();
+    expect(section("extension-settings")).toBeNull();
   });
 
   it("folds 'No setup needed' into the L1 Hero and removes empty configuration cards for zero-config extensions", async () => {

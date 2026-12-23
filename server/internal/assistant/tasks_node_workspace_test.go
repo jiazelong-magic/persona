@@ -14,7 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -22,9 +22,11 @@ import (
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
-type workspaceCallDeadlineHub struct {
-	Hub
-	observe func(context.Context, DeviceCall)
+func workspaceCallDeadlineHub(hub Hub, observe func(context.Context, DeviceCall)) *hubOver {
+	return &hubOver{Hub: hub, deviceCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+		observe(ctx, call)
+		return hub.DeviceCall(ctx, call)
+	}}
 }
 
 func TestTaskPlanContainerUsesOnDemandRepoMirrors(t *testing.T) {
@@ -72,7 +74,7 @@ func testTaskPlanContainerMirrorPrepare(t *testing.T, inline bool) {
 		}
 		return result, nil
 	}
-	setHub(h.s, workspaceCallDeadlineHub{Hub: h.f, observe: func(ctx context.Context, call DeviceCall) {
+	setHub(h.s, workspaceCallDeadlineHub(h.f, func(ctx context.Context, call DeviceCall) {
 		if inline && call.Method == repositorywire.MethodRepoMirrorEnsure {
 			t.Error("workspace dispatch sent a standalone mirror ensure")
 		}
@@ -86,7 +88,7 @@ func testTaskPlanContainerMirrorPrepare(t *testing.T, inline bool) {
 				t.Errorf("prepare deadline leaves %v, want %v for refresh plus fallback", time.Until(deadline), want)
 			}
 		}
-	}})
+	}))
 
 	ctx := t.Context()
 	args := `{"tasks":[{"title":"Prepare workspace","prompt":"Update the repositories","role":"worker","machine":"box","permission":"bypassPermissions","done_when":["Tests pass"],"workspace":{"container":{"selected_repo_ids":["repo_web","repo_api"]}}}]}`
@@ -123,11 +125,6 @@ func testTaskPlanContainerMirrorPrepare(t *testing.T, inline bool) {
 	}
 }
 
-func (h workspaceCallDeadlineHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
-	h.observe(ctx, call)
-	return h.Hub.DeviceCall(ctx, call)
-}
-
 func TestTaskDispatchPreparesWorkspaceOnNode(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -137,10 +134,12 @@ func TestTaskDispatchPreparesWorkspaceOnNode(t *testing.T) {
 		plain        bool
 		boundCount   int
 		explicitName string
+		confirmed    bool
 	}{
 		{name: "prefer new", preferNew: true},
 		{name: "occupied cwd", occupied: true},
 		{name: "explicit new", explicit: true},
+		{name: "confirmed new", explicit: true, confirmed: true},
 		{name: "explicit branch", explicit: true, explicitName: "topic/requested"},
 		{name: "folder only", explicit: true, plain: true},
 		{name: "bound remote root", explicit: true, boundCount: 1},
@@ -148,14 +147,10 @@ func TestTaskDispatchPreparesWorkspaceOnNode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(database.Close)
+			database := managerDB(t)
 			st := repositorystore.New(database)
 			h := newWorkspaceTestHarness(t, st)
-			setHub(h.s, workspaceCallDeadlineHub{Hub: h.f, observe: func(ctx context.Context, call DeviceCall) {
+			setHub(h.s, workspaceCallDeadlineHub(h.f, func(ctx context.Context, call DeviceCall) {
 				if call.Method != taskworkspace.MethodPrefix+"prepare" {
 					return
 				}
@@ -167,7 +162,7 @@ func TestTaskDispatchPreparesWorkspaceOnNode(t *testing.T) {
 				if tc.boundCount == 0 && left > taskworkspace.RPCTimeout {
 					t.Errorf("local prepare budget increased to %v", left)
 				}
-			}})
+			}))
 			h.f.nodes["task.workspace.capabilities"] = func(string, json.RawMessage) (any, error) {
 				return taskworkspace.Capabilities{Capability: taskworkspace.Capability, Start: true, LocalGit: true, EmptyRepositories: true}, nil
 			}
@@ -258,21 +253,30 @@ func TestTaskDispatchPreparesWorkspaceOnNode(t *testing.T) {
 				}
 			}
 			resolved := plan.Tasks[0].WorkspaceResolved
-			if resolved == nil || resolved.Path != dir || resolved.Branch != branch || len(resolved.Repositories) != count ||
-				h.prepareCalls != 0 || h.startCalls != 0 {
-				t.Fatal("plan was not read-only or used the wrong path", resolved)
+			require(t, resolved != nil && resolved.Path == dir && resolved.Branch == branch && len(resolved.Repositories) == count &&
+				h.prepareCalls == 0 && h.startCalls == 0, "plan was not read-only or used the wrong path: %+v", resolved)
+			var opts planStartOptions
+			if tc.confirmed {
+				ctx = ownerStart(ctx)
+				rev, err := h.s.reviewPlanPermissions(ctx, plan, nil, opts)
+				mustDo(t, err)
+				opts.permissions = rev.Review().Permissions
+				require(t, len(opts.permissions) == 1 && opts.permissions[0].Workspace == dir && opts.permissions[0].Effective == proto.ModeBypass, "preview: %+v", opts.permissions)
+				// A changed source at the same destination must invalidate this card.
+				commit = strings.Repeat("b", 40)
+				_, err = h.s.startPlanWithOptions(ctx, plan.ID, nil, false, opts)
+				_, conflict := permconfirm.ConflictReview(err)
+				require(t, conflict && h.prepareCalls == 0 && h.startCalls == 0, "accepted a changed repository snapshot: %v", err)
+				commit = strings.Repeat("a", 40)
 			}
-			if _, err := h.s.startPlan(ctx, plan.ID, nil, false); err != nil {
-				t.Fatal(err)
-			}
+			_, err = h.s.startPlanWithOptions(ctx, plan.ID, nil, false, opts)
+			mustDo(t, err)
 			waitFor(t, "managed workspace launch", func() bool {
 				todo, ok := h.s.todoNow(id)
 				return ok && (len(todo.Agents) == 1 || todo.StartError != "")
 			})
 			todo, _ := h.s.todoNow(id)
-			if len(todo.Agents) != 1 || todo.Agents[0].Cwd != dir {
-				t.Fatal("dispatch failed", todo.StartError, todo.Agents)
-			}
+			require(t, len(todo.Agents) == 1 && todo.Agents[0].Cwd == dir, "dispatch failed: %s, %+v", todo.StartError, todo.Agents)
 			h.mu.Lock()
 			start, prepared, prepares, starts := h.lastStart, h.lastPrepare, h.prepareCalls, h.startCalls
 			h.mu.Unlock()
@@ -547,11 +551,7 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(database.Close)
+			database := managerDB(t)
 			st := repositorystore.New(database)
 			h := newWorkspaceTestHarness(t, st)
 			destination := "box"

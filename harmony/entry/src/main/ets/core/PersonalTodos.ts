@@ -1,4 +1,4 @@
-import { hasPersonalTodosModule, shouldShowCoreTasksSwitcher, TASKS_MANAGER_HEADER } from './TasksKernel.ts';
+import { hasPersonalTodosModule, resolveTasksCapability, TASKS_MANAGER_HEADER } from './TasksKernel.ts';
 import type { TasksKernelCapabilityInput, TasksKernelPhase } from './TasksKernel.ts';
 import type { DueGroupsWireGroup } from './TodoDueBuckets.ts';
 
@@ -7,7 +7,7 @@ export const PERSONAL_TODOS_PATH: string = '/api/v1/modules/personal-todos';
 export type PersonalTodosSource = 'legacy' | 'core_tasks' | 'personal_todos';
 
 export function resolvePersonalTodosSource(input: TasksKernelCapabilityInput): PersonalTodosSource {
-  if (!shouldShowCoreTasksSwitcher(input)) return 'legacy';
+  if (!resolveTasksCapability(input).canRead) return 'legacy';
   return hasPersonalTodosModule(input) ? 'personal_todos' : 'core_tasks';
 }
 
@@ -215,7 +215,10 @@ export function parsePersonalTodoItemResponse(raw: Record<string, Object>, id: s
 }
 
 export function parsePersonalTodoPage(raw: Record<string, Object>): PersonalTodoPage {
-  const items = raw['items'];
+  // The canonical module answers {items}. A verified pre-handler absence retries the identical
+  // collection read at the legacy wide /todos route, which answers {todos}; this explicit personal
+  // decoder understands both envelopes so the N-1 fallback keeps the personal list readable.
+  const items = raw['items'] !== undefined ? raw['items'] : raw['todos'];
   if (items !== null && !Array.isArray(items)) throw invalidResponse();
   const due = raw['due'];
   if (due !== undefined && !Array.isArray(record(due)['groups'])) throw invalidResponse();
