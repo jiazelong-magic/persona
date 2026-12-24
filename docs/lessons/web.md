@@ -1,5 +1,15 @@
 # Lessons: web UI and interactions
 
+## Saving a chat copies what is new (#39469)
+
+- A chat at work is saved for switching back about once a second. The save sent all of it (up to 2,000 items) through
+  JSON and walked the result to measure it, in the page's main thread, and over 4 MiB it did so for about eleven tails to
+  find one that fits. In three chats side by side it became the most expensive thing the page did.
+- `cleanCacheItems` and the size counts now keep an item's copy and its size with the item (`WeakMap`), in memory and for
+  IndexedDB. That is safe because items and their copies are never written to: whoever changes one makes a new object.
+- An idle callback is no excuse for work that grows with the page: with a timeout it runs in the middle of typing, and
+  once it has begun nothing can interrupt it.
+
 ## An overlay over the macOS titlebar drags the window, whatever its z-index (#32694)
 
 Under the unified titlebar the window's top 44 px is a drag region (`-webkit-app-region: drag` on the sidebar's
@@ -292,6 +302,18 @@ Writing SVG path numbers as short as they go drops the separator before a number
 commit. The icon library's path writer (`web/src/ui/icon-library/path-data.mjs`) puts a space before every third number
 of such a run. A generator that compacts numbers needs the same guard, or the commit hook stops it on the first icon
 that happens to spell an address.
+
+## A module that arrives between a drawing and its effect is missed for good (#39882)
+
+`LaterNodes` drew an empty frame while the later icons loaded, and subscribed in an effect that began with
+`if (later) return`. When the icons came after the drawing and before the effect, nothing drew them again and the
+frame stayed empty. It was rare while only one module loaded late; once the table of file icons loaded on demand too,
+both modules landed together and most file links in a reply kept an empty icon in four runs of six.
+
+Use `onDemand(...).useModule()` (`web/src/lib/on-demand.ts`): `useSyncExternalStore` reads the value again when it
+subscribes, and a failed load is asked for again. A hand-written effect has to draw again when the value is already
+there. `Icon.later.test.tsx` holds React's scheduler tasks back (`setImmediate`, stubbed before `react-dom` loads) to
+put the arrival between the two every time.
 
 ## The first screen's icon list comes from what it draws, not from what its code names (#31830)
 
@@ -797,8 +819,10 @@ changes: merge it, keep its note, and append yours with a new pair.
 - It runs in a state updater, so React does it while it draws, and again for each waiting update when a draw is
   interrupted. With three such chats in the split stage the merges took longer than the items took to come. The waiting
   ones piled up, each draw had more to do than the last, and one frame reached 26 s.
-- A chat the page follows is cut to about its newest 128 items, but kept whole once an older item started a subagent or
-  is queued. The chats that do the most are the ones that only grow.
+- A chat the page follows is cut to about its newest 128 items, but was kept whole once an older item had started a
+  subagent or was queued. The chats that do the most were the ones that only grew. `followingWindowStart` now lets a
+  finished subagent go (#39468): what still needs its place keeps its own turn and all after it, never a hole, because
+  an older page is read from the window's first item.
 - `appendLive` (`web/src/lib/turns.ts`) now puts a batch at the end, or renews its items in place, and gives up for the
   whole merge when the batch may do anything else. `turns.live-merge.test.ts` holds both to the same result over
   thousands of made-up conversations, has one case for each condition, and counts how much of the chat is read.
@@ -812,6 +836,15 @@ changes: merge it, keep its note, and append yours with a new pair.
 - `mergeItems` built a new array on every call, so a batch that only repeated what the chat had still gave React new items. Every line was then recomputed, every effect keyed on the items ran again, and the scroll effect read `scrollHeight` (a forced page layout). In production, after a switch into some chats, the page did this eight to ten times a second for over a minute: React's scheduler ran each round, with no input, request or socket message behind it.
 - A merge keeps an unchanged item's object and returns `have` when nothing changed (`stabilizeById` in `lib/stable-lines.ts`), so the same batch merged again is dropped before any render. Any loop that repeats such a batch then ends by itself.
 - An effect that runs on every items change must stay cheap. `restoreOutbox` read every localStorage key on each update; it now reads them only when the kept copies, the store's list or the sends in flight changed. Another tab's writes reach the page as `storage` events.
+
+## A check that can fail must say so where its feature is offered (#39511)
+
+The sidebar's groups bind each menu and drag to the exact profile object it started on, which is right before a write.
+The same check also decided whether to draw the menu items and whether a drop did anything, and it answered only
+"nothing". So the feature vanished without a word while a change was being saved, on a saved copy of the profile, and
+whenever a push replaced the profile with the same content (the chat count alone did). Keep the two apart: offer the
+feature when the hub has it, give the reason when it cannot be used now, and compare again just before the write. A
+push that touches none of what an edit depends on carries the snapshot over (`withSidebarCount`).
 
 ## A new top-level function moves the first screen by more than its own bytes (#36378)
 
@@ -2267,6 +2300,10 @@ with the all-account Refresh action: another provider's collector can time out a
 waiting. Propagate readback failures to the check button instead of swallowing them and reporting success. Preserve the
 shared reading sequence and credential fence so stale polls or another sign-in cannot overwrite the new result. Regress
 both a successful native check followed by changed readings and a successful check followed by a failed readback.
+
+A browser's `no-store` does not invalidate the manager's merged usage cache (#33701). When an explicit check
+publishes a new snapshot, invalidate the merge even if another machine is still answering the collector round.
+Test both completion orders and distinguish a successful request from a current reading for each sign-in.
 
 ## New Agent directory labels are not launch paths (#21085)
 
